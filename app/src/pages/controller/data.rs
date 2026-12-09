@@ -10,7 +10,7 @@ use bu_controller::layout::ActionSet;
 use bu_controller::os::{Battery, Connection, PadInfo, PadOs, PadSource};
 use bu_controller::real::{RealPads, RealSteam};
 use bu_controller::service::Opened;
-use bu_controller::{Change, ControllerService, Game, Layout, PadKind, PadView, Part, Prefs, Result};
+use bu_controller::{Change, ControllerService, Game, Layout, LayoutSource, PadKind, PadView, Part, Prefs, Result};
 
 use crate::undo::{DefaultItem, Val};
 
@@ -143,7 +143,8 @@ impl Svc {
         }
         for k in [PadKind::DualSenseEdge, PadKind::DualShock4, PadKind::Xbox] {
             for g in self.games(k).unwrap_or_default() {
-                if self.has_original(&g.key, k) {
+                // Order 137: a game with no entry uses Steam's layout as it is (and the list now holds every installed game)
+                if !matches!(g.source, LayoutSource::NoEntry(_)) && self.has_original(&g.key, k) {
                     add(k, &g);
                 }
             }

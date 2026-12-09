@@ -131,7 +131,7 @@ fn s(key: &str, pid: u32, started: u64) -> SessionInfo {
 
 #[test]
 fn new_apps_volume_first_session_of_each_new_app_start() {
-    assert_eq!((DEFAULT_ON, DEFAULT_VOLUME), (true, 0.5), "the drawing's defaults (A_012_01)");
+    assert_eq!((DEFAULT_ON, DEFAULT_VOLUME), (false, 0.5), "Order 135: off by default (the slider keeps 50 %, it only counts once the switch is on)");
     let mut n = NewAppsVolume::new(true, 0.5, SINCE);
     assert_eq!(n.on_session_created(&s("a1", 10, SINCE + 1)), Some(0.5));
     assert_eq!(n.on_session_created(&s("a2", 10, SINCE + 1)), None, "second session of the same run: left alone");
@@ -157,6 +157,14 @@ fn new_apps_volume_switch_and_slider() {
     assert_eq!(n.volume(), 0.0);
 }
 
+#[test]
+fn new_apps_volume_default_is_off_and_touches_no_app() {
+    let mut n = NewAppsVolume::new(DEFAULT_ON, DEFAULT_VOLUME, SINCE);
+    assert!(!n.is_on());
+    assert_eq!(n.on_session_created(&s("a", 10, SINCE + 1)), None, "the default: a new app keeps the volume it has");
+    assert!(!bu_audio::watch::WatchConfig::default().new_apps, "the watcher's default config listens for nothing");
+}
+
 // ------------------------------------------------------------------------------------------------ the engine on the fake
 #[test]
 fn engine_puts_back_through_the_os_and_sets_new_app_volume() {
@@ -176,6 +184,16 @@ fn engine_puts_back_through_the_os_and_sets_new_app_volume() {
     assert_eq!(e.handle(Event::SessionCreated(ns), ms(500)), vec![Did::NewAppVolume { key: "spotify-1".into(), pid: 100, volume: 0.5 }]);
     assert_eq!(e.os.sessions[0].1.volume, 0.5);
     assert_eq!(e.os.log, vec!["set_default arctis Console", "set_session_volume spotify-1 50"]);
+}
+
+#[test]
+fn engine_with_the_default_switch_leaves_a_new_apps_volume_alone() {
+    let mut e = Engine::new(FakeOs::drawing(), true, NewAppsVolume::new(DEFAULT_ON, DEFAULT_VOLUME, SINCE)).unwrap();
+    let mut ns = session("obs-1", 100, r"C:\Apps\obs64.exe", SessionState::Active, 0.1);
+    ns.process_started = SINCE + 1;
+    e.os.sessions.push(("arctis".into(), ns.clone()));
+    assert!(e.handle(Event::SessionCreated(ns), ms(500)).is_empty());
+    assert!(!e.os.log.iter().any(|l| l.starts_with("set_session_volume")), "{:?}", e.os.log);
 }
 
 #[test]

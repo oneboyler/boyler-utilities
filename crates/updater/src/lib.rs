@@ -30,7 +30,7 @@ pub use error::{Result, UpdateError};
 pub use http::{FakeHttp, FakeReply, Http, Request, Response};
 #[cfg(windows)]
 pub use http_win::WinHttp;
-pub use release::{AssetInfo, ReleaseInfo};
+pub use release::{short_notes, AssetInfo, ReleaseInfo};
 pub use swap::{recover_without_plan, run_swap, Fallback, FakeProcs, Procs, StartOutcome, SwapPlan, SwapResult, SwapStatus};
 pub use version::Version;
 

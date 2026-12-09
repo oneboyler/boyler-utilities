@@ -9,8 +9,8 @@
 use crate::model::SessionInfo;
 use std::collections::HashSet;
 
-/// The drawing's defaults (A_012_01 b): on, 50 %.
-pub const DEFAULT_ON: bool = true;
+/// The defaults: OFF (Order 135 - was on in A_012_01 b; the volume is only used once the switch is on), 50 %.
+pub const DEFAULT_ON: bool = false;
 pub const DEFAULT_VOLUME: f32 = 0.5;
 
 #[derive(Debug, Clone)]

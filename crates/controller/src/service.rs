@@ -32,6 +32,10 @@ use std::time::{Duration, Instant};
 /// list was read 4-5 times per click); the configset - which layout each game uses - is still read fresh every time.
 pub const NAMES_KEEP: Duration = Duration::from_secs(30);
 
+/// Order 137: Steam's index of one pad type with no game in it (his real `configset_DS4*.vdf`: tab indents, LF) - what the
+/// app starts from when `configset_controller_<type>.vdf` does not exist yet.
+pub const CONFIGSET_NEW: &str = "\"controller_config\"\n{\n}\n";
+
 /// One undoable step: every file it changed with its bytes before (None = the file did not exist) and after.
 #[derive(Debug, Clone)]
 struct Step {
@@ -143,6 +147,12 @@ impl<O: SteamOs> ControllerService<O> {
             return Err(Error::LayoutMissing(path));
         }
         let layout = self.parse_layout(&path, self.read_text(&path)?)?;
+        // Order 137: Steam's official layout of a game with no entry is used only when it IS for this pad type
+        if let LayoutSource::NoEntry(_) = game.source {
+            if Some(layout.header().controller_type.to_ascii_lowercase().as_str()) != crate::steam::official_type(kind) {
+                return Err(Error::NoLayoutFile(game.name.clone()));
+            }
+        }
         Ok(Opened { game, kind, path, layout })
     }
 
@@ -282,7 +292,7 @@ impl<O: SteamOs> ControllerService<O> {
             let url = format!("autosave://{}", own_path.display());
             layout.set_header("url", &url).map_err(|err| Error::Layout { path: o.path.clone(), err })?;
             let prog = match &o.game.source {
-                LayoutSource::Workshop(id) => Some(format!("workshop://{id}")),
+                LayoutSource::Workshop(id) | LayoutSource::NoEntry(Some(id)) => Some(format!("workshop://{id}")),
                 LayoutSource::Template(f) => Some(format!("template://{f}")),
                 _ => None,
             };
@@ -292,7 +302,8 @@ impl<O: SteamOs> ControllerService<O> {
                 }
             }
             let cs_path = self.steam.configset_path(kind);
-            let cs = self.read_text_exact(&cs_path)?;
+            // Order 137: no index for this pad type yet (a DualShock 4 nobody changed in Steam) → Steam's empty one
+            let cs = self.configset_text(&cs_path)?;
             let new_cs = configset_to_autosave(&cs, &o.game.key).map_err(|err| Error::Edit { path: cs_path.clone(), err })?;
             // this game's own entry as it was: kept once (below, only when the change goes ahead) so "Back to how your PC
             // was" puts back only this entry
@@ -449,13 +460,22 @@ impl<O: SteamOs> ControllerService<O> {
         }
         let cs_path = self.steam.configset_path(kind);
         if let Some(entry) = self.entry_of(&cs_path, &game.key)? {
-            let now = self.read_text_exact(&cs_path)?;
+            let now = self.configset_text(&cs_path)?;
             let cur = configset_entry(&now, &game.key).map_err(|err| Error::Parse { path: cs_path.clone(), err })?;
             if cur != entry {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// A configset's text; Steam's empty index when there is none for this pad type yet (Order 137).
+    fn configset_text(&self, cs_path: &Path) -> Result<String> {
+        if self.os.exists(cs_path) {
+            self.read_text_exact(cs_path)
+        } else {
+            Ok(CONFIGSET_NEW.to_string())
+        }
     }
 
     /// Is this controller's settings file as it was before the app's first change (or never changed by the app)?
@@ -488,9 +508,16 @@ impl<O: SteamOs> ControllerService<O> {
         //    entry, and only if the app changed it (an entry backup exists); every other game's entry and anything Steam
         //    changed meanwhile stay as they are now
         if let Some(entry) = self.entry_of(&cs_path, &game.key)? {
-            let now = self.read_text_exact(&cs_path)?;
-            let new = configset_put_entry(&now, &game.key, entry.as_deref()).map_err(|err| Error::Edit { path: cs_path.clone(), err })?;
-            plan.push((cs_path, Some(new.into_bytes())));
+            // Order 137: no index now and no entry to put back = nothing to do (never a new, empty index)
+            if entry.is_some() || self.os.exists(&cs_path) {
+                let now = self.configset_text(&cs_path)?;
+                let new = configset_put_entry(&now, &game.key, entry.as_deref()).map_err(|err| Error::Edit { path: cs_path.clone(), err })?;
+                // an index the app created (there was none) that this reset leaves with no game goes again; one Steam
+                // keeps empty itself is left alone
+                let created = self.original_of(&cs_path)? == Some(None);
+                let gone = created && new == CONFIGSET_NEW && now != CONFIGSET_NEW;
+                plan.push((cs_path, if gone { None } else { Some(new.into_bytes()) }));
+            }
         }
         // 2. the layout file from its own backup
         if let Some(target) = self.original_of(&layout)? {

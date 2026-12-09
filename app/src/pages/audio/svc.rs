@@ -442,7 +442,7 @@ pub fn sample_look(name: &str) -> Option<SampleLook> {
 }
 
 // ------------------------------------------------------------------ Keep my devices / New apps volume (the app's part)
-/// The two switches' values (the drawing's defaults: Keep on; New apps on, 50 %). Kept for the app's life; saved with
+/// The two switches' values (the defaults: Keep on; New apps off, 50 % once it is on). Kept for the app's life; saved with
 /// the settings store (`load_rules` / `set_rules`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rules {
@@ -453,7 +453,7 @@ pub struct Rules {
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules { keep: true, new_on: true, new_vol: 0.5 }
+        Rules { keep: true, new_on: false, new_vol: 0.5 }
     }
 }
 

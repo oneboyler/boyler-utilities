@@ -38,7 +38,7 @@ pub struct WatchConfig {
 }
 
 impl Default for WatchConfig {
-    /// The drawing's defaults (A_012_01): Keep my devices on; New apps volume on, 50 %.
+    /// The defaults: Keep my devices on; New apps volume off (Order 135), 50 % once it is on.
     fn default() -> Self {
         WatchConfig { keep_devices: true, new_apps: crate::newvol::DEFAULT_ON, new_apps_volume: crate::newvol::DEFAULT_VOLUME, mic_lock: None, read_only: false }
     }

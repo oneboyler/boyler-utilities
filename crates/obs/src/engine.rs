@@ -2,7 +2,8 @@
 //! clip saved / instant replay on-off / recording start-stop / storage / connection, the Save clip key's "press again to
 //! turn instant replay on", any key's "OBS isn't open - press again to start it", the Switch scene key (next row of the
 //! user's list, in any scene collection, with the row's own resolution + FPS, instant replay restarted around a change -
-//! Order 132), the Save clip key also pressed through remote control (Order 132), "Keep instant replay on at all
+//! Order 132; a scene clicked in OBS gets its row's resolution + FPS the same way - Order 134), the Save clip key also
+//! pressed through remote control (Order 132), "Keep instant replay on at all
 //! times", "Turn off instant replay while recording", applying OBS-side settings (profile keys / clip length / folder,
 //! OBS closed and reopened when needed), turning OBS's remote control on, "Start OBS with Windows".
 //!
@@ -253,6 +254,8 @@ pub enum T {
     LaWait,
     RaWait,
     RaStart,
+    /// OBS's scene changed by itself (a click in OBS): its row's video once OBS has been still a moment (Order 134)
+    SceneClick,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +268,7 @@ enum R {
     Mode,
     RbTime,
     CurScene,
+    ClickScene,
     Colls,
     Scenes,
     Items,
@@ -363,6 +367,15 @@ struct St {
     sc_coll: String,
     /// every collection's file (the switch list's other collections)
     files: Vec<Coll>,
+    /// the program scene as OBS last reported it (its events; the app's own switch doesn't write it)
+    obs_scene: String,
+    /// scenes the app itself asked OBS for (Switch scene key, roll-back) whose change event hasn't come yet, with until
+    /// when they count
+    own_scenes: VecDeque<(String, u64)>,
+    /// the scene of the roll-back request that is out
+    undo_scene: String,
+    /// until when OBS's scene / collection events are the app's own collection change (u64::MAX = its request is out)
+    own_coll_until: u64,
 }
 
 /// One switch (the Switch scene key): GetRecordStatus -> GetVideoSettings -> [the scene's video source size] ->
@@ -371,6 +384,9 @@ struct St {
 #[derive(Default)]
 struct Sw {
     active: bool,
+    /// Order 134: a scene he clicked in OBS - only its row's video (no scene / collection set, no roll-back of the scene,
+    /// nothing at all while recording or when nothing differs)
+    click: bool,
     step: Option<R>,
     was_rb: bool,
     /// the collection, size or FPS changes: instant replay is restarted around it
@@ -464,6 +480,16 @@ const CLIP_GIVE_UP_MS: u64 = 30_000;
 const MAX_REQ: usize = 96;
 /// a collection that just opened: its capture device's size asked for up to this many more times, every 500 ms
 const SW_SRC_TRIES: u32 = 16;
+/// a scene clicked in OBS gets its video once OBS has stayed on it this long (his clicks came 0.5 s apart)
+const CLICK_SETTLE_MS: u64 = 1000;
+/// a switch / roll-back / restart is still running: looked at again this often
+const CLICK_BUSY_MS: u64 = 250;
+/// the app's own scene request whose event never came counts this long
+const OWN_SCENE_MS: u64 = 15_000;
+/// ... and this long once OBS has answered it
+const OWN_ANSWERED_MS: u64 = 2000;
+/// scene events this long after the app's own collection change are still its own (OBS loading the collection)
+const OWN_COLL_GRACE_MS: u64 = 1500;
 
 pub struct Engine {
     pub cfg: ObsCfg,
@@ -1222,7 +1248,9 @@ impl Engine {
             self.kill(T::Rbe);
             self.s.quiet_start = false;
         }
-        // back to the collection, scene and video it came from, one request after another
+        self.own_coll_answered(h);
+        // back to the collection, scene and video it came from, one request after another (a clicked scene stays: only
+        // the video goes back)
         let o = self.sw.orig_video;
         if self.sw.coll_set && !self.sw.orig_coll.is_empty() {
             let c = self.sw.orig_coll.clone();
@@ -1259,8 +1287,20 @@ impl Engine {
     fn undo_next(&mut self, h: &mut dyn Host) {
         self.kill(T::SwUndo);
         self.undo_wait = false;
+        self.own_coll_answered(h);
+        let back = std::mem::take(&mut self.s.undo_scene);
+        self.own_scene_answered(h, &back);
         if let Some((ty, data)) = self.undo.pop_front() {
             self.undo_wait = true;
+            match ty {
+                "SetCurrentProgramScene" => {
+                    let n = js(data.get("sceneName"), "").to_string();
+                    self.own_scene(h, &n);
+                    self.s.undo_scene = n;
+                }
+                "SetCurrentSceneCollection" => self.s.own_coll_until = u64::MAX,
+                _ => {}
+            }
             self.send_req(h, R::SwUndo, ty, Some(data), "");
             self.set_timer(h, T::SwUndo, 60000);
             return;
@@ -1274,7 +1314,9 @@ impl Engine {
         self.kill(T::Switch);
         self.kill(T::SwRetry);
         self.sw.active = false;
-        self.s.scene = self.sw.target.name.clone();
+        if !self.sw.click {
+            self.s.scene = self.sw.target.name.clone();
+        }
         let on = self.s.rb;
         let [_, _, w, hh, n, d] = self.sw.want;
         let fps = if n > 0 && d > 0 { format!("{DOT}{} fps", fps_text((n as i64 * 100 / d as i64) as i32)) } else { String::new() };
@@ -1302,6 +1344,13 @@ impl Engine {
     fn sw_decide(&mut self, h: &mut dyn Host, size: Option<(i32, i32)>) {
         self.sw_set_want(size);
         self.sw.reset = self.sw_video_differs();
+        if !self.sw.reset && self.sw.click {
+            // the clicked scene's video is already right: nothing is sent, no popup, instant replay untouched
+            self.kill(T::Switch);
+            self.sw.active = false;
+            h.log("CLICK video already right: nothing changed");
+            return;
+        }
         if !self.sw.reset {
             self.sw_set_scene(h);
             return;
@@ -1312,9 +1361,16 @@ impl Engine {
 
     /// instant replay is off (or was never on): the collection first, then the scene
     fn sw_after_stop(&mut self, h: &mut dyn Host) {
+        if self.sw.click {
+            // OBS is on the clicked scene already: only its video
+            self.sw.video_t0 = h.now_ms();
+            self.sw_set_video(h);
+            return;
+        }
         if self.sw.other && !self.sw.coll_set {
             // a collection loads its sources first: wait generously
             self.sw_step(h, R::SwColl, 60000);
+            self.s.own_coll_until = u64::MAX;
             let c = self.sw.target.coll.clone();
             self.send_req(h, R::SwColl, "SetCurrentSceneCollection", Some(json!({"sceneCollectionName": c})), "");
             return;
@@ -1325,7 +1381,97 @@ impl Engine {
     fn sw_set_scene(&mut self, h: &mut dyn Host) {
         self.sw_step(h, R::SwScene, 15000);
         let t = self.sw.target.name.clone();
+        self.own_scene(h, &t);
         self.send_req(h, R::SwScene, "SetCurrentProgramScene", Some(json!({"sceneName": t})), &t);
+    }
+
+    // ---- Order 134: a scene he clicks in OBS (or any scene change that isn't the app's own) gets its row's video
+
+    /// the app asks OBS for this scene itself: its change event is not a click
+    fn own_scene(&mut self, h: &dyn Host, name: &str) {
+        self.s.own_scenes.push_back((name.to_string(), h.now_ms() + OWN_SCENE_MS));
+    }
+
+    /// OBS answered the app's scene request: its event comes with the answer or right after it - an event that never
+    /// comes (OBS was on that scene already) must not swallow a later click on it
+    fn own_scene_answered(&mut self, h: &dyn Host, name: &str) {
+        let end = h.now_ms() + OWN_ANSWERED_MS;
+        if let Some(e) = self.s.own_scenes.iter_mut().rev().find(|(n, _)| n == name) {
+            e.1 = e.1.min(end);
+        }
+    }
+
+    /// the app's own collection request was answered (or given up): its loading events still count a moment longer
+    fn own_coll_answered(&mut self, h: &dyn Host) {
+        if self.s.own_coll_until == u64::MAX {
+            self.s.own_coll_until = h.now_ms() + OWN_COLL_GRACE_MS;
+        }
+    }
+
+    /// OBS's scene changed to `name`: the app's own request (that one and older ones are used up), else a change of his
+    fn own_scene_change(&mut self, h: &dyn Host, name: &str) -> bool {
+        let now = h.now_ms();
+        self.s.own_scenes.retain(|(_, until)| now < *until);
+        if let Some(i) = self.s.own_scenes.iter().position(|(n, _)| n == name) {
+            self.s.own_scenes.drain(..=i);
+            return true;
+        }
+        now < self.s.own_coll_until
+    }
+
+    /// a recording started while a clicked scene's video was being changed: it ends here, no popup, no more video tries;
+    /// instant replay the change had stopped comes back now, or when the recording ends ("Turn off instant replay while
+    /// recording")
+    fn click_rec_abort(&mut self, h: &mut dyn Host) {
+        h.log("CLICK recording started: nothing more changed");
+        self.kill(T::Switch);
+        self.kill(T::SwRetry);
+        if self.rbe.active && self.rbe.purpose == Rbe::Switch {
+            self.rbe.active = false;
+            self.kill(T::Rbe);
+            self.s.quiet_start = false;
+        }
+        self.sw.active = false;
+        if (self.sw.was_rb || self.set.keep_rb) && !self.s.rb {
+            if self.set.off_rec {
+                self.s.rec_paused = true;
+            } else {
+                self.rbe_begin(h, Rbe::Restore, 0);
+            }
+        }
+    }
+
+    /// a switch, roll-back, instant replay restart or OBS-settings change is running: a click waits for it to end
+    fn click_busy(&self) -> bool {
+        self.sw.active || self.undo_wait || !self.undo.is_empty() || self.rbe.active || self.oa.step != Oa::Idle || self.la == La::Starting
+    }
+
+    /// OBS has stayed on a scene he picked: the row's video for it, like the Switch scene key would set it
+    fn click_start(&mut self, h: &mut dyn Host) {
+        if !self.s.ident {
+            return;
+        }
+        if self.s.rec {
+            h.log(&format!("CLICK {}: recording, nothing changed", self.s.obs_scene));
+            return;
+        }
+        if self.s.obs_scene.is_empty() {
+            // the collection changed: which scene OBS is on is asked first
+            self.send_req(h, R::ClickScene, "GetCurrentProgramScene", None, "");
+            return;
+        }
+        let here = (self.s.coll.clone(), self.s.obs_scene.clone());
+        let colls = self.colls();
+        let at = |r: &SceneRow| find_row(&colls, r).map(|(c, s)| (colls[c].name.clone(), colls[c].scenes[s].name.clone()));
+        let Some(r) = self.set.scenes.iter().find(|r| at(r).as_ref() == Some(&here)).cloned() else {
+            h.log(&format!("CLICK {}: not in the list, nothing changed", here.1));
+            return;
+        };
+        h.log(&format!("CLICK {}: its row's video", here.1));
+        let (coll, name) = here;
+        self.sw = Sw { active: true, click: true, orig: name.clone(), orig_coll: coll.clone(), target: SceneRow { name, coll, ..r }, ..Default::default() };
+        self.sw_step(h, R::SwRec, 10000);
+        self.send_req(h, R::SwRec, "GetRecordStatus", None, "");
     }
 
     /// the scene is set (after a restart-worthy change): the video if it differs, then instant replay
@@ -1393,10 +1539,14 @@ impl Engine {
                 if ok && jb(g("outputActive")) {
                     self.kill(T::Switch);
                     self.sw.active = false;
+                    if self.sw.click {
+                        h.log("CLICK recording: nothing changed");
+                        return;
+                    }
                     self.pop(h, Color::Red, Icon::Cross, "Stop recording first", "Can't switch while recording", "Can't switch", "recording");
                     return;
                 }
-                if !self.sw_pick_target() {
+                if !self.sw.click && !self.sw_pick_target() {
                     self.sw_fail(h, "no other scene in the list");
                     return;
                 }
@@ -1462,6 +1612,7 @@ impl Engine {
                 }
             }
             R::SwColl => {
+                self.own_coll_answered(h);
                 if !ok {
                     self.sw_fail(h, "SetCurrentSceneCollection refused");
                     return;
@@ -1473,11 +1624,18 @@ impl Engine {
             }
             R::SwScene => {
                 if !ok {
+                    // no change event will come for it
+                    let t = self.sw.target.name.clone();
+                    if let Some(i) = self.s.own_scenes.iter().rposition(|(n, _)| *n == t) {
+                        self.s.own_scenes.remove(i);
+                    }
                     self.sw_fail(h, "SetCurrentProgramScene refused");
                     return;
                 }
                 self.sw.scene_set = true;
                 self.s.scene = self.sw.target.name.clone();
+                let t = self.sw.target.name.clone();
+                self.own_scene_answered(h, &t);
                 if !self.sw.reset {
                     // keep instant replay on: also after a switch that didn't need a restart
                     if self.set.keep_rb && !self.s.rb {
@@ -1635,6 +1793,9 @@ impl Engine {
                     }
                     self.storage_check(h, false);
                     self.set_timer(h, T::Minute, 60000);
+                    if self.sw.active && self.sw.click {
+                        self.click_rec_abort(h);
+                    }
                 } else if st == OUT_STOPPED {
                     let len = if self.s.rec_start != 0 { h.now_ms() - self.s.rec_start } else { 0 };
                     let restore = self.s.rec_paused && !self.s.rb;
@@ -1659,13 +1820,25 @@ impl Engine {
                 self.state_changed(h);
             }
             "CurrentProgramSceneChanged" => {
-                self.s.scene = js(g("sceneName"), "").to_string();
+                let n = js(g("sceneName"), "").to_string();
+                self.s.scene = n.clone();
+                self.s.obs_scene = n.clone();
+                // (not while connecting: OBS may still be loading its collection - nothing at OBS start or on connect)
+                if !self.own_scene_change(h, &n) && self.s.greeted {
+                    // his own change (a click in OBS): its row's video once OBS stays on it (a new click restarts the wait)
+                    self.set_timer(h, T::SceneClick, CLICK_SETTLE_MS);
+                }
                 self.state_changed(h);
             }
             "CurrentSceneCollectionChanged" => {
                 self.s.coll = js(g("sceneCollectionName"), "").to_string();
+                // its scene isn't known until OBS says it (its event may have come before this one)
+                self.s.obs_scene.clear();
                 self.read_files(h);
                 self.set_timer(h, T::Rescan, 500);
+                if h.now_ms() >= self.s.own_coll_until && self.s.greeted {
+                    self.set_timer(h, T::SceneClick, CLICK_SETTLE_MS);
+                }
             }
             "SceneCollectionListChanged" => {
                 self.read_files(h);
@@ -1993,8 +2166,21 @@ impl Engine {
             R::CurScene => {
                 let n = g("sceneName").and_then(|v| v.as_str()).unwrap_or_else(|| js(g("currentProgramSceneName"), ""));
                 self.s.scene = n.to_string();
+                self.s.obs_scene = n.to_string();
                 self.s.have_scene = true;
                 self.maybe_greet(h);
+            }
+            R::ClickScene => {
+                let n = g("sceneName").and_then(|v| v.as_str()).unwrap_or_else(|| js(g("currentProgramSceneName"), ""));
+                if ok && !n.is_empty() && self.s.obs_scene.is_empty() {
+                    self.s.obs_scene = n.to_string();
+                    self.s.scene = n.to_string();
+                    if self.click_busy() {
+                        self.set_timer(h, T::SceneClick, CLICK_BUSY_MS);
+                    } else {
+                        self.click_start(h);
+                    }
+                }
             }
             R::Colls => {
                 if ok {
@@ -2286,7 +2472,7 @@ impl Engine {
         self.rbe = RbeS::default();
         self.ra = RaS::default();
         self.reqs.clear();
-        for t in [T::RaWait, T::RaStart, T::Rbe, T::Clip, T::Minute, T::Switch, T::SwRetry, T::SwUndo, T::Hello, T::Rescan] {
+        for t in [T::RaWait, T::RaStart, T::Rbe, T::Clip, T::Minute, T::Switch, T::SwRetry, T::SwUndo, T::Hello, T::Rescan, T::SceneClick] {
             self.kill(t);
         }
         self.state_changed(h);
@@ -2557,6 +2743,15 @@ impl Engine {
             }
             // a roll-back request got no answer: on with the next
             T::SwUndo => self.undo_next(h),
+            T::SceneClick => {
+                if self.click_busy() {
+                    // handled after it ends, for the scene OBS is on then
+                    self.set_timer(h, T::SceneClick, CLICK_BUSY_MS);
+                    return;
+                }
+                self.kill(T::SceneClick);
+                self.click_start(h);
+            }
             T::Rbe => self.rbe_tick(h),
             T::Oa => {
                 self.kill(T::Oa);

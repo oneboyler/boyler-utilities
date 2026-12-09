@@ -1111,6 +1111,505 @@ fn switching_while_recording_is_refused() {
     assert_eq!(t.last_popup().main, "Can't switch while recording");
 }
 
+// ---- Order 134: a scene clicked in OBS gets its row's Resolution + FPS
+
+/// his list (Dec 3): 16:9 (Auto), 21:9 (Auto), ps5 (collection Untitled, 3840 x 2160, FPS not set)
+fn his_rows() -> Settings {
+    with_rows(vec![row("16:9", "Untitled", None, 0), row("21:9", "Untitled", None, 0), row("ps5", "Untitled", Some((3840, 2160)), 0)])
+}
+
+/// he clicks a scene in OBS: OBS's own scene change event
+fn click(t: &mut T, scene: &str) {
+    t.event("CurrentProgramSceneChanged", json!({"sceneName": scene}));
+}
+
+const STOPPED: &str = "OBS_WEBSOCKET_OUTPUT_STOPPED";
+const STARTED: &str = "OBS_WEBSOCKET_OUTPUT_STARTED";
+
+/// (1) his exact case: on 16:9 at 1920 x 1080, he clicks ps5 in OBS -> 3840 x 2160 in one video change, instant replay
+/// stopped before and started after, the key's blue popup; the scene itself is never set by the app
+#[test]
+fn a_scene_clicked_in_obs_gets_its_rows_resolution() {
+    let mut t = T::new("click", his_rows());
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    let p = t.h.popups.len();
+    click(&mut t, "ps5");
+    assert!(t.sent_since(n).is_empty(), "nothing before OBS has been still for a moment");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], json!({"baseWidth": 3840, "baseHeight": 2160, "outputWidth": 3840, "outputHeight": 2160, "fpsNumerator": 60, "fpsDenominator": 1}));
+    t.wait(501);
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    assert_eq!(t.sent_since(n), vec!["GetRecordStatus", "GetVideoSettings", "GetReplayBufferStatus", "StopReplayBuffer", "SetVideoSettings", "StartReplayBuffer"]);
+    assert_eq!(t.popups_since(p), vec![("Now clipping ps5".to_string(), format!("3840 x 2160{DOT}60 fps{DOT}instant replay on"))]);
+    assert_eq!((t.last_popup().color, t.last_popup().icon), (Color::Blue, Icon::Switch));
+    assert_eq!(t.h.view.scene, "ps5");
+    // nothing more afterwards
+    t.wait(5000);
+    assert_eq!(t.sent_since(n).len(), 6);
+
+    // a row's own FPS goes with the size in the same change; instant replay off before = left off ("keep on" not set)
+    let mut t = T::new("clickfps", with_rows(vec![row("16:9", "Untitled", None, 0), row("ps5", "Untitled", Some((3840, 2160)), 12000)]));
+    t.connect_with(false, true);
+    let n = t.h.sent.len();
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": false}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(3840, 2160, 120));
+    assert_eq!(t.sent_since(n), vec!["GetRecordStatus", "GetVideoSettings", "GetReplayBufferStatus", "SetVideoSettings"]);
+    assert_eq!(t.last_popup().top, format!("3840 x 2160{DOT}120 fps{DOT}instant replay off"));
+
+    // "keep instant replay on at all times": started after the change even though it was off
+    let mut t = T::new("clickkeep", Settings { keep_rb: true, ..his_rows() });
+    t.connect_with(true, true);
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": false}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    t.answer("SetVideoSettings", true, json!({}));
+    t.wait(501);
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    assert_eq!(t.last_popup().top, format!("3840 x 2160{DOT}60 fps{DOT}instant replay on"));
+}
+
+/// (1) Auto: a monitor scene = its monitor's size; a scene without a monitor = its video source's size as OBS reports it;
+/// nothing reported = the size stays (only the FPS, when the row has one)
+#[test]
+fn a_clicked_auto_scene_takes_the_monitor_or_the_source_size() {
+    let mut t = T::new("clickauto", with_rows(vec![row("16:9", "Untitled", None, 0), row("21:9", "Untitled", None, 0), row("ps5", "Untitled", None, 0)]));
+    t.connect_with(true, true);
+    click(&mut t, "21:9");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(3840, 2160, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(1920, 1080, 60), "monitor 2's size");
+    t.wait(501);
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    assert_eq!(t.last_popup().main, "Now clipping 21:9");
+
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer_items("ps5", vec![elgato_item(3840, 2160)]);
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(3840, 2160, 60), "the Elgato's size as OBS reports it");
+
+    // no signal (0 x 0) and no FPS of its own: the size stays - nothing differs, nothing is changed
+    let mut t = T::new("clickauto0", with_rows(vec![row("16:9", "Untitled", None, 0), row("ps5", "Untitled", None, 0)]));
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    let p = t.h.popups.len();
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer_items("ps5", vec![elgato_item(0, 0)]);
+    t.wait(3000);
+    assert_eq!(t.sent_since(n), vec!["GetRecordStatus", "GetVideoSettings", "GetSceneItemList"]);
+    assert!(t.popups_since(p).is_empty());
+}
+
+/// (2) size and FPS already right: no change, no popup, instant replay untouched
+#[test]
+fn a_clicked_scene_whose_video_is_already_right_changes_nothing() {
+    let mut t = T::new("clicksame", his_rows());
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    let p = t.h.popups.len();
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(3840, 2160, 60));
+    t.wait(3000);
+    assert_eq!(t.sent_since(n), vec!["GetRecordStatus", "GetVideoSettings"], "only reads: no video change, instant replay not touched");
+    assert!(t.popups_since(p).is_empty());
+    assert!(t.h.view.replay);
+}
+
+/// (4) while OBS records: nothing is changed and no popup
+#[test]
+fn a_scene_clicked_while_recording_changes_nothing() {
+    // the recording is known from OBS's event: nothing is even asked
+    let mut t = T::new("clickrec", his_rows());
+    t.connect_with(true, true);
+    t.event("RecordStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    let n = t.h.sent.len();
+    let p = t.h.popups.len();
+    click(&mut t, "ps5");
+    t.wait(3000);
+    assert!(t.sent_since(n).is_empty(), "{:?}", t.sent_since(n));
+    assert!(t.popups_since(p).is_empty());
+
+    // recording found only by asking: still nothing, no popup
+    let mut t = T::new("clickrec2", his_rows());
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    let p = t.h.popups.len();
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": true}));
+    t.wait(3000);
+    assert_eq!(t.sent_since(n), vec!["GetRecordStatus"]);
+    assert!(t.popups_since(p).is_empty());
+}
+
+/// (4, review) he clicks, then starts recording while the change runs: no retries, no popup, instant replay not started
+/// during the recording ("Turn off instant replay while recording" on: it comes back when the recording ends)
+#[test]
+fn a_recording_started_during_a_click_change_ends_it_quietly() {
+    let mut t = T::new("clickrecmid", his_rows());
+    t.connect_with(true, true);
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let p = t.h.popups.len();
+    t.event("RecordStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    let n = t.h.sent.len();
+    t.answer("SetVideoSettings", false, json!({})); // OBS: an output is running (500)
+    t.wait(15_000);
+    assert!(t.sent_since(n).is_empty(), "{:?}", t.sent_since(n));
+    assert_eq!(t.popups_since(p).iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["Recording"]);
+    t.event("RecordStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    assert_eq!(t.sent_since(n), vec!["StartReplayBuffer"], "instant replay back on after the recording");
+
+    // "Turn off instant replay while recording" off: instant replay back on at once
+    let mut t = T::new("clickrecmid2", Settings { off_rec: false, ..his_rows() });
+    t.connect_with(true, true);
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let n = t.h.sent.len();
+    t.event("RecordStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    t.answer("SetVideoSettings", false, json!({}));
+    t.wait(15_000);
+    assert!(!t.sent_since(n).iter().any(|r| r == "SetVideoSettings"));
+    assert!(t.sent_since(n).iter().any(|r| r == "StartReplayBuffer"));
+    assert!(t.h.popups.iter().all(|x| x.main != "Couldn't switch"));
+}
+
+/// (1, review) he changes the scene collection in OBS: the scene OBS is on is asked, then its row's video
+#[test]
+fn a_collection_changed_in_obs_gets_its_scenes_video() {
+    let mut t = T::new("clickcoll", with_rows(vec![row("16:9", "Untitled", None, 0), row("PS5", "PS5 4K60", Some((3840, 2160)), 0)]));
+    t.connect(true);
+    t.event("CurrentSceneCollectionChanged", json!({"sceneCollectionName": "PS5 4K60"}));
+    t.wait(1000);
+    t.answer("GetCurrentProgramScene", true, json!({"sceneName": "PS5"}));
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(2560, 1440, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(3840, 2160, 60));
+    assert!(!t.has_sent("SetCurrentSceneCollection") && !t.has_sent("SetCurrentProgramScene"));
+}
+
+/// (8, review) the key's scene request OBS never sent an event for doesn't swallow a later click on that scene
+#[test]
+fn a_click_back_to_the_keys_scene_still_counts() {
+    let mut t = T::new("clickstale", his_rows());
+    t.connect_with(true, true);
+    t.input(Input::Key { which: KeyWhich::Switch, down: true, mouse: false, mods: 0 });
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("SetCurrentProgramScene", true, json!({})); // 21:9, no event from OBS
+    t.wait(2500);
+    click(&mut t, "16:9");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(2560, 1440, 60)); // 16:9's video is right: nothing
+    t.wait(500);
+    click(&mut t, "21:9");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(3840, 2160, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(1920, 1080, 60), "21:9 = monitor 2's size");
+}
+
+/// (5) a scene that is not in his list: nothing changes
+#[test]
+fn a_clicked_scene_not_in_the_list_changes_nothing() {
+    let mut t = T::new("clickother", with_rows(vec![row("16:9", "Untitled", None, 0), row("ps5", "Untitled", Some((3840, 2160)), 0)]));
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    let p = t.h.popups.len();
+    click(&mut t, "21:9");
+    t.wait(3000);
+    assert!(t.sent_since(n).is_empty());
+    assert!(t.popups_since(p).is_empty());
+    // a row of the same name in another collection is not this scene
+    let mut t = T::new("clickother2", with_rows(vec![row("16:9", "Untitled", None, 0), row("ps5", "PS5 4K60", Some((3840, 2160)), 0)]));
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    click(&mut t, "ps5");
+    t.wait(3000);
+    assert!(t.sent_since(n).is_empty());
+}
+
+/// (6) a step fails: the video back, instant replay back on, the red "Couldn't switch" - the scene stays where he clicked
+#[test]
+fn a_failed_click_change_goes_back_but_keeps_his_scene() {
+    // the video change refused: nothing to undo but instant replay
+    let mut t = T::new("clickfail", his_rows());
+    t.connect_with(true, true);
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let n = t.h.sent.len();
+    t.fail("SetVideoSettings", 600);
+    assert_eq!((t.last_popup().color, t.last_popup().main.as_str()), (Color::Red, "Couldn't switch"));
+    assert_eq!(t.sent_since(n), vec!["StartReplayBuffer"], "no scene roll-back");
+    assert_eq!(t.h.view.scene, "ps5");
+
+    // instant replay never comes back after the change: the video goes back to 1920 x 1080; still no scene roll-back
+    let mut t = T::new("clickfail2", his_rows());
+    t.connect_with(true, true);
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    t.answer("SetVideoSettings", true, json!({}));
+    let n = t.h.sent.len();
+    for _ in 0..42 {
+        t.wait(1000);
+        while !t.pending("GetReplayBufferStatus").is_empty() {
+            t.answer("GetReplayBufferStatus", true, json!({"outputActive": false}));
+        }
+    }
+    assert_eq!(t.last_popup().main, "Couldn't switch");
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(1920, 1080, 60));
+    assert!(!t.sent_since(n).iter().any(|r| r == "SetCurrentProgramScene" || r == "SetCurrentSceneCollection"));
+    t.wait(5000);
+    assert!(!t.sent_since(n).iter().any(|r| r == "GetRecordStatus"), "the failure itself starts no new change");
+}
+
+/// (7) fast clicking (his log: two scene changes 0.5 s apart): one video change, for the scene OBS stays on; a click
+/// during a running change is handled after it ends, never two at once
+#[test]
+fn fast_clicks_make_one_change_for_the_last_scene() {
+    let mut t = T::new("clickfast", his_rows());
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    click(&mut t, "ps5");
+    t.wait(500);
+    click(&mut t, "21:9");
+    t.wait(500);
+    assert!(t.sent_since(n).is_empty(), "the second click restarts the wait");
+    t.wait(500);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(3840, 2160, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(1920, 1080, 60), "21:9 = monitor 2's size");
+    t.wait(501);
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    t.wait(3000);
+    assert_eq!(t.sent_since(n), vec!["GetRecordStatus", "GetVideoSettings", "GetReplayBufferStatus", "StopReplayBuffer", "SetVideoSettings", "StartReplayBuffer"]);
+    assert_eq!(t.last_popup().main, "Now clipping 21:9");
+
+    // a click while a change runs: that change ends first, then the scene OBS is on gets its video
+    let mut t = T::new("clickduring", his_rows());
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    click(&mut t, "ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    click(&mut t, "16:9");
+    t.wait(2000);
+    assert_eq!(t.sent_since(n).iter().filter(|r| *r == "GetRecordStatus").count(), 1, "never two at once");
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(3840, 2160, 60));
+    t.wait(501);
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    assert_eq!(t.last_popup().main, "Now clipping ps5");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(3840, 2160, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(2560, 1440, 60), "16:9 = monitor 1's size");
+    t.wait(501);
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    assert_eq!(t.last_popup().main, "Now clipping 16:9");
+
+    // a click while a Switch scene key switch runs: the key's switch ends first, then the clicked scene
+    let mut t = T::new("clickkey", his_rows());
+    t.connect_with(true, true);
+    t.input(Input::Key { which: KeyWhich::Switch, down: true, mouse: false, mods: 0 });
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(2560, 1440, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    click(&mut t, "21:9"); // OBS's event for the key's own scene change (not a click)
+    t.answer("SetCurrentProgramScene", true, json!({}));
+    click(&mut t, "ps5"); // he clicks while the key's video change runs
+    t.wait(1500);
+    let n = t.h.sent.len();
+    t.answer("SetVideoSettings", true, json!({}));
+    t.wait(501);
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    assert_eq!(t.last_popup().main, "Now clipping 21:9");
+    assert!(t.sent_since(n).iter().all(|r| r != "GetRecordStatus"), "nothing new while the key's switch runs");
+    t.wait(1000);
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    let r = t.answer("SetVideoSettings", true, json!({}));
+    assert_eq!(r["d"]["requestData"], video(3840, 2160, 60));
+}
+
+/// not on connect: OBS's scene events while the app is still connecting (OBS loading its collection) change nothing
+#[test]
+fn a_scene_event_while_connecting_changes_nothing() {
+    let mut t = T::new("clickconnect", his_rows());
+    t.h.os.with(|s| s.running = true);
+    t.e.start(&mut t.h);
+    let g = t.h.gen;
+    t.input(Input::Ws(WsEvent::Open(g)));
+    t.msg(json!({"op": 0, "d": {"obsWebSocketVersion": "5.5.0", "rpcVersion": 1}}));
+    t.msg(json!({"op": 2, "d": {"negotiatedRpcVersion": 1}}));
+    t.answer("GetSceneCollectionList", true, json!({"currentSceneCollectionName": "Untitled", "sceneCollections": ["PS5 4K60", "Untitled"]}));
+    let n = t.h.sent.len();
+    click(&mut t, "ps5");
+    t.wait(3000);
+    assert!(t.sent_since(n).is_empty(), "{:?}", t.sent_since(n));
+}
+
+/// (8) the scene / collection changes the Switch scene key and its roll-back cause start no second video change
+#[test]
+fn own_switches_start_no_click_change() {
+    // the key: OBS's scene event comes before the answer (and once more after it, late)
+    let mut t = T::new("ownkey", his_rows());
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    t.input(Input::Key { which: KeyWhich::Switch, down: true, mouse: false, mods: 0 });
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(2560, 1440, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    click(&mut t, "21:9");
+    t.answer("SetCurrentProgramScene", true, json!({}));
+    t.answer("SetVideoSettings", true, json!({}));
+    t.wait(501);
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    t.wait(5000);
+    assert_eq!(t.sent_since(n), vec!["GetRecordStatus", "GetVideoSettings", "GetReplayBufferStatus", "StopReplayBuffer", "SetCurrentProgramScene", "SetVideoSettings", "StartReplayBuffer"]);
+    // its event arriving only after the switch ended: still the key's own
+    let mut t = T::new("ownkeylate", his_rows());
+    t.connect_with(true, true);
+    let n = t.h.sent.len();
+    t.input(Input::Key { which: KeyWhich::Switch, down: true, mouse: false, mods: 0 });
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(1920, 1080, 60));
+    t.answer("SetCurrentProgramScene", true, json!({}));
+    t.wait(1500);
+    click(&mut t, "21:9");
+    t.wait(5000);
+    assert_eq!(t.sent_since(n), vec!["GetRecordStatus", "GetVideoSettings", "SetCurrentProgramScene"]);
+
+    // the key into another collection: OBS's events while the collection loads are the key's own
+    let mut t = T::new("owncoll", with_rows(vec![row("16:9", "Untitled", None, 0), row("PS5", "PS5 4K60", Some((3840, 2160)), 6000)]));
+    t.connect(true);
+    t.input(Input::Key { which: KeyWhich::Switch, down: true, mouse: false, mods: 0 });
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(2560, 1440, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    click(&mut t, "PS5");
+    t.event("CurrentSceneCollectionChanged", json!({"sceneCollectionName": "PS5 4K60"}));
+    t.answer("SetCurrentSceneCollection", true, json!({}));
+    click(&mut t, "PS5");
+    t.answer("SetCurrentProgramScene", true, json!({}));
+    t.answer("SetVideoSettings", true, json!({}));
+    t.wait(501);
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    let n = t.h.sent.len();
+    t.wait(5000);
+    assert!(t.sent_since(n).iter().all(|r| r.starts_with("GetScene") || r == "GetInputSettings"), "{:?}", t.sent_since(n));
+
+    // a failed key switch's roll-back: OBS's event for the scene going back is the app's own
+    let mut t = T::new("ownback", his_rows());
+    t.connect_with(true, true);
+    t.input(Input::Key { which: KeyWhich::Switch, down: true, mouse: false, mods: 0 });
+    t.answer("GetRecordStatus", true, json!({"outputActive": false}));
+    t.answer("GetVideoSettings", true, video(2560, 1440, 60));
+    t.answer("GetReplayBufferStatus", true, json!({"outputActive": true}));
+    t.answer("StopReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": false, "outputState": STOPPED}));
+    click(&mut t, "21:9");
+    t.answer("SetCurrentProgramScene", true, json!({}));
+    let n = t.h.sent.len();
+    t.fail("SetVideoSettings", 600);
+    click(&mut t, "16:9");
+    t.answer("SetCurrentProgramScene", true, json!({}));
+    t.answer("StartReplayBuffer", true, json!({}));
+    t.event("ReplayBufferStateChanged", json!({"outputActive": true, "outputState": STARTED}));
+    t.wait(5000);
+    assert_eq!(t.sent_since(n), vec!["SetCurrentProgramScene", "StartReplayBuffer"]);
+}
+
 #[test]
 fn obs_closed_first_press_says_so_second_press_starts_it() {
     let mut t = T::new("la", no_keep());

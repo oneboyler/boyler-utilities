@@ -16,8 +16,9 @@
 use crate::error::{Error, Result};
 use crate::os::SteamOs;
 use crate::parts::PadKind;
+use crate::appinfo::AppInfo;
 use crate::vdf::{Doc, Node};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Steam's app id of the Desktop layout.
@@ -36,6 +37,10 @@ pub enum LayoutSource {
     Template(String),
     /// Something else Steam wrote (kept, shown, not edited).
     Other(String, String),
+    /// Order 137: no entry for this controller type yet (an installed game / a shortcut nobody changed in Steam). Some = the
+    /// official layout Steam gives this controller type for sure (its workshop id, [`AppInfo::official_for`]); None =
+    /// Steam's choice can't be read for sure here - the tab says "change it once in Steam", it never guesses a layout.
+    NoEntry(Option<String>),
 }
 
 /// Per-game Steam Input switch (Steam's `UseSteamControllerConfig`; meaning of the numbers: 0 = off is measured on other
@@ -76,6 +81,10 @@ pub struct Names {
     pub apps: BTreeMap<u32, String>,
     pub shortcuts: Vec<String>,
     pub switches: BTreeMap<String, String>,
+    /// Order 137: what Steam's app cache says about the installed games (type, official layouts).
+    pub info: BTreeMap<u32, AppInfo>,
+    /// Installed games on a beta branch (appmanifest `BetaKey`): official layouts are listed per branch, not read here.
+    pub betas: BTreeSet<u32>,
 }
 
 /// Steam on this PC + the account whose layouts are shown.
@@ -159,8 +168,14 @@ impl SteamPaths {
             LayoutSource::Autosave => Some(self.autosave_path(&game.key, kind)),
             LayoutSource::Workshop(id) => self.workshop_file(os, id),
             LayoutSource::Template(f) => Some(self.template_path(f)),
-            LayoutSource::Other(..) => None,
+            LayoutSource::NoEntry(Some(id)) => self.workshop_file(os, id),
+            LayoutSource::Other(..) | LayoutSource::NoEntry(None) => None,
         }
+    }
+
+    /// Steam's app cache (Order 137, binary, read-only).
+    pub fn appinfo_path(&self) -> PathBuf {
+        self.dir.join("appcache").join("appinfo.vdf")
     }
 
     /// Steam's own layout behind a `progenitor` line (`workshop://<id>` / `template://<file>` / a bare template name).
@@ -223,19 +238,30 @@ impl SteamPaths {
 
     /// App id → name for every installed Steam game.
     pub fn app_names(&self, os: &dyn SteamOs) -> BTreeMap<u32, String> {
-        let mut out = BTreeMap::new();
+        self.app_manifests(os).0
+    }
+
+    /// Every installed Steam game: app id → name, and the ones on a beta branch (`UserConfig` / `MountedConfig` `BetaKey`
+    /// other than "" / "public").
+    fn app_manifests(&self, os: &dyn SteamOs) -> (BTreeMap<u32, String>, BTreeSet<u32>) {
+        let (mut out, mut betas) = (BTreeMap::new(), BTreeSet::new());
         for lib in self.libraries(os) {
             let apps = lib.join("steamapps");
             for e in os.list(&apps).unwrap_or_default() {
                 let Some(id) = e.name.strip_prefix("appmanifest_").and_then(|r| r.strip_suffix(".acf")).and_then(|s| s.parse::<u32>().ok()) else { continue };
                 if let Ok(doc) = read_doc(os, &apps.join(&e.name)) {
-                    if let Some(name) = doc.top().and_then(|t| t.child_value("name")) {
+                    let Some(top) = doc.top() else { continue };
+                    if let Some(name) = top.child_value("name") {
                         out.insert(id, name.to_string());
+                    }
+                    let beta = ["UserConfig", "MountedConfig"].iter().filter_map(|c| top.child(c)?.child_value("BetaKey")).any(|b| !b.trim().is_empty() && !b.trim().eq_ignore_ascii_case("public"));
+                    if beta {
+                        betas.insert(id);
                     }
                 }
             }
         }
-        out
+        (out, betas)
     }
 
     /// Shortcut names (non-Steam games added to Steam) from the binary `shortcuts.vdf`.
@@ -263,9 +289,13 @@ impl SteamPaths {
         out
     }
 
-    /// The names behind the game list (every appmanifest of every library, the shortcuts, localconfig.vdf).
+    /// The names behind the game list (every appmanifest of every library, the shortcuts, localconfig.vdf, Steam's app
+    /// cache for the installed games).
     pub fn names(&self, os: &dyn SteamOs) -> Names {
-        Names { apps: self.app_names(os), shortcuts: self.shortcut_names(os), switches: self.steam_input_switches(os) }
+        let (apps, betas) = self.app_manifests(os);
+        let want: BTreeSet<u32> = apps.keys().copied().collect();
+        let info = os.read(&self.appinfo_path()).ok().and_then(|b| crate::appinfo::read(&b, &want)).unwrap_or_default();
+        Names { apps, shortcuts: self.shortcut_names(os), switches: self.steam_input_switches(os), info, betas }
     }
 
     /// Every game with a layout for this controller type (the game popup's list).
@@ -299,6 +329,35 @@ impl SteamPaths {
             };
             out.push(Game { key, appid, name, shortcut, installed, source, steam_input });
         }
+        // Order 137: every installed game and shortcut with no entry yet (Steam keeps none until the first change in Steam
+        // - with a DualShock 4 nobody changed, `configset_controller_ps4.vdf` does not even exist), by name
+        let has = |k: &str| out.iter().any(|g| g.key.eq_ignore_ascii_case(k) || g.key.to_lowercase() == k.to_lowercase());
+        let mut more = Vec::new();
+        for (id, name) in names {
+            let key = id.to_string();
+            let info = n.info.get(id);
+            if *id == DESKTOP_APPID || *id == REDIST_APPID || !info.is_none_or(|i| i.is_playable()) || has(&key) {
+                continue;
+            }
+            let official = match (info, official_type(kind)) {
+                (Some(i), Some(t)) if !n.betas.contains(id) => i.official_for(t).map(|o| o.id.clone()),
+                _ => None,
+            };
+            let steam_input = switches.get(&key).map(|v| SteamInputSwitch::Value(v.clone())).unwrap_or(SteamInputSwitch::Default);
+            more.push(Game { key, appid: Some(*id), name: name.clone(), shortcut: false, installed: true, source: LayoutSource::NoEntry(official), steam_input });
+        }
+        for s in shortcuts {
+            // Steam keys a shortcut by its lower-case title (measured: `epic games launcher`)
+            let key = s.to_lowercase();
+            if s.trim().is_empty() || has(&key) || more.iter().any(|g: &Game| g.key == key) {
+                continue;
+            }
+            let steam_input = switches.get(&key).map(|v| SteamInputSwitch::Value(v.clone())).unwrap_or(SteamInputSwitch::Default);
+            more.push(Game { key, appid: None, name: s.clone(), shortcut: true, installed: true, source: LayoutSource::NoEntry(None), steam_input });
+        }
+        // the ones that can be changed here first (the tab opens on the first game), then by name
+        more.sort_by_cached_key(|g| (g.source == LayoutSource::NoEntry(None), g.name.to_lowercase()));
+        out.extend(more);
         Ok(out)
     }
 
@@ -314,6 +373,21 @@ impl SteamPaths {
             .collect();
         v.sort();
         v
+    }
+}
+
+/// Steamworks Common Redistributables: an appmanifest on every PC, never played.
+const REDIST_APPID: u32 = 228980;
+
+/// The `controller_type` of the official layouts Steam gives this pad (Order 137). None = the Edge: Steam writes its files
+/// as `controller_ps5_edge` and gave his Edge Rocket League's `controller_generic` layout (no `controller_ps5` one listed),
+/// so which official layout it takes is not sure from here.
+pub fn official_type(kind: PadKind) -> Option<&'static str> {
+    match kind {
+        PadKind::DualShock4 => Some("controller_ps4"),
+        PadKind::DualSense => Some("controller_ps5"),
+        PadKind::Xbox => Some("controller_xboxone"),
+        PadKind::DualSenseEdge => None,
     }
 }
 

@@ -41,6 +41,8 @@ fn main() {
                                 bu_controller::LayoutSource::Workshop(id) => format!("community/official layout {id}"),
                                 bu_controller::LayoutSource::Template(t) => format!("Steam template {t}"),
                                 bu_controller::LayoutSource::Other(k, v) => format!("{k} {v}"),
+                                bu_controller::LayoutSource::NoEntry(Some(id)) => format!("no entry yet - Steam's official layout {id}"),
+                                bu_controller::LayoutSource::NoEntry(None) => "no entry yet - Steam's layout not sure from here".to_string(),
                             };
                             println!("  - {} ({}) · {src}{}", g.name, g.appid.map(|a| a.to_string()).unwrap_or_else(|| "shortcut".into()), if g.installed { "" } else { " · not installed" });
                             match s.open(&g.key, kind) {

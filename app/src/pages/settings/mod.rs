@@ -1,7 +1,8 @@
 //! The Settings tab (menu-v22 page `set`, Order 024): App (Start with Windows · Theme · Glass style), All shortcuts (every key
 //! in the app; a row opens its feature, Search's key is set right here), Reset (Back to how your PC was · Windows defaults ·
 //! Reset the app's own settings) and the cleaner About (the app, its version, Check for updates - ONLY on click; a new version
-//! updates the app itself in the small "Updating…" window; no repo yet = "updates not set up yet").
+//! is NOT downloaded by the check: the "Update available" window asks first (Order 136), and Update updates the app itself in
+//! the small "Updating…" window; no repo yet = "updates not set up yet").
 //!
 //! Every box is the drawing's CSS, quoted on each builder. Keys are the keys manager's (All shortcuts lists its actions;
 //! Search's field is its `srch.open`); the app-wide asks go through the page API (`TempReq` only records them for the test
@@ -22,7 +23,7 @@ use crate::ui::cx::{Cx, Ev};
 use crate::ui::el::{idx, key, lh, sub, Cursor, El, Key};
 use crate::ui::pieces::button::{self, Kind};
 use crate::ui::pieces::{self, dialog, group, keyfield, link, mitems, progress, reset, seg, toggle};
-use crate::ui::{cmix, CTL, CTL_H, FG, FG2, FG3, GREEN, HAIR, HOV, KEY, WIN_W};
+use crate::ui::{cmix, ACC, CTL, CTL_H, FG, FG2, FG3, GREEN, HAIR, HOV, KEY, WIN_W};
 
 use autostart::AutoStart;
 use bu_updater::{CheckResult, Phase, ReleaseInfo, UpdateError};
@@ -42,6 +43,8 @@ const K_GH: Key = key("set.github");
 const K_LIC: Key = key("set.lic");
 const K_UPD: Key = key("set.upd");
 const K_UPD_NO: Key = key("set.upd.cancel");
+/// Order 136: the "Update available" window (its buttons `sub(K_UPA, "no")` / `sub(K_UPA, "go")`, the dialog's "x" / "out")
+const K_UPA: Key = key("set.upa");
 const K_ASK: Key = key("set.ask");
 /// the shared confirm's buttons (`mitems::confirm`: `sub(key, "no")` / `sub(key, "go")`)
 fn k_ask_no() -> Key {
@@ -107,6 +110,10 @@ enum AbLine {
     NotSetUp,
     NoRelease,
     Failed(String),
+    /// Order 136: a newer version is out and the "Update available" window asks (nothing downloaded): "v<new> is out"
+    Available(String),
+    /// Order 136: Not now / × / Esc / a click beside the window - nothing was downloaded: "v<new> is out · not updated"
+    NotUpdated(String),
     Updating(String),
     /// Cancel was clicked; `update()` has not answered yet (it may still end Ok past the point of no return)
     Cancelling(String),
@@ -138,6 +145,14 @@ impl UpdUi {
     }
 }
 
+/// Order 136: the "Update available" window - the newer release (nothing downloaded yet), its short notes, when it opened.
+#[derive(Clone, Debug)]
+struct AskUi {
+    rel: ReleaseInfo,
+    notes: Vec<String>,
+    opened_at: f64,
+}
+
 #[derive(Clone, Debug)]
 enum Pop {
     None,
@@ -162,6 +177,8 @@ pub struct Settings {
     checking: bool,
     upd: Option<UpdUi>,
     // the page's state (dropped on close)
+    /// Order 136: the "Update available" window (a menu close dismisses it like Not now: nothing was downloaded)
+    ask: Option<AskUi>,
     pop: Pop,
     boxes: std::collections::HashMap<Key, (f32, f32, f32, f32)>,
     /// the toast of `say` went to the frame (`cx.toast`)
@@ -187,6 +204,7 @@ impl Default for Settings {
             ab: AbLine::NotChecked,
             checking: false,
             upd: None,
+            ask: None,
             pop: Pop::None,
             boxes: Default::default(),
             toast_sent: false,
@@ -299,7 +317,7 @@ impl Settings {
     }
 
     fn check(&mut self) {
-        if self.checking || self.upd.is_some() {
+        if self.checking || self.upd.is_some() || self.ask.is_some() {
             return;
         }
         // the driver refuses while a worker still runs or once an update is staged: then nothing changes on the page
@@ -315,6 +333,35 @@ impl Settings {
         if self.driver.as_mut().is_some_and(|d| d.update(rel)) {
             self.ab = AbLine::Updating(ver.clone());
             self.upd = Some(UpdUi { ver, opened_at: now, stage: 0, stage_at: now, done: 0, total, dl_from: now, ready: false, cancel_asked: false });
+        }
+    }
+
+    /// Order 136: a newer release downloads nothing yet - the "Update available" window asks first.
+    fn ask_update(&mut self, rel: ReleaseInfo, now: f64) {
+        self.ab = AbLine::Available(rel.version.to_string());
+        let notes = bu_updater::short_notes(&rel.notes);
+        self.ask = Some(AskUi { rel, notes, opened_at: now });
+        // (the page's own Reset popup, if one was opened while it checked, goes: one window at a time)
+        self.pop = Pop::None;
+    }
+
+    /// Order 136: Update -> the Updating window, as before (download, Cancel, install, restart).
+    fn ask_go(&mut self, now: f64) {
+        if let Some(a) = self.ask.take() {
+            let ver = a.rel.version.to_string();
+            self.start_update(a.rel, now);
+            // (the driver refuses only while a worker runs or once spent - then nothing was downloaded)
+            if self.upd.is_none() {
+                self.ab = AbLine::NotUpdated(ver);
+            }
+        }
+    }
+
+    /// Order 136: Not now / × / Esc / a click beside the window: it closes, nothing was downloaded; a new click on Check
+    /// for updates checks (and asks) again.
+    fn not_now(&mut self) {
+        if let Some(a) = self.ask.take() {
+            self.ab = AbLine::NotUpdated(a.rel.version.to_string());
         }
     }
 
@@ -336,7 +383,7 @@ impl Settings {
                         Ok(CheckResult::NotSetUp) => self.ab = AbLine::NotSetUp,
                         Ok(CheckResult::NoReleases) => self.ab = AbLine::NoRelease,
                         Ok(CheckResult::UpToDate { .. }) => self.ab = AbLine::Newest,
-                        Ok(CheckResult::Available(rel)) => self.start_update(rel, now),
+                        Ok(CheckResult::Available(rel)) => self.ask_update(rel, now),
                         Err(e) => self.ab = AbLine::Failed(update::reason(&e)),
                     }
                 }
@@ -484,8 +531,9 @@ impl Settings {
             AbLine::NotSetUp => t(format!("Version {v} \u{b7} updates not set up yet")),
             AbLine::NoRelease => t(format!("Version {v} \u{b7} no release published yet")),
             AbLine::Failed(e) => t(format!("Version {v} \u{b7} could not check \u{b7} {e}")),
-            AbLine::Updating(n) | AbLine::Cancelling(n) | AbLine::Cancelled(n) | AbLine::UpdateFailed(n, _) => {
+            AbLine::Available(n) | AbLine::NotUpdated(n) | AbLine::Updating(n) | AbLine::Cancelling(n) | AbLine::Cancelled(n) | AbLine::UpdateFailed(n, _) => {
                 let rest = match &self.ab {
+                    AbLine::NotUpdated(_) => " \u{b7} not updated".to_string(),
                     AbLine::Updating(_) => " \u{b7} updating now".to_string(),
                     AbLine::Cancelling(_) => " \u{b7} cancelling\u{2026}".to_string(),
                     AbLine::Cancelled(_) => " \u{b7} update cancelled".to_string(),
@@ -772,6 +820,8 @@ impl Page for Settings {
             // About
             Ev::Click(k) if *k == K_CHECK => self.check(),
             Ev::Click(k) if *k == K_UPD_NO => self.cancel_update(),
+            Ev::Click(k) if *k == sub(K_UPA, "go") => self.ask_go(now),
+            Ev::Click(k) if *k == sub(K_UPA, "no") || *k == sub(K_UPA, "x") || *k == sub(K_UPA, "out") => self.not_now(),
             Ev::Click(k) if *k == K_NEWS || *k == K_GH => {
                 // the releases page / the repo in the user's browser - never from a test copy (no browser in tests)
                 if !self.env.test {
@@ -800,6 +850,10 @@ impl Page for Settings {
         // the Updating window (`miniDlg('Updating…', …, {cls:'upddlg', noX:true, locked})`)
         if let Some(u) = self.upd.clone().filter(UpdUi::shown) {
             return Some(self.updating(cx, &u, now));
+        }
+        // Order 136: the "Update available" window (`miniDlg('Update available', …, {cls:'upddlg askdlg'})`, with its ×)
+        if let Some(a) = self.ask.clone() {
+            return Some(self.asking(cx, &a));
         }
         match self.pop.clone() {
             Pop::Ask(b) => {
@@ -839,6 +893,8 @@ impl Page for Settings {
     fn popup_dismiss(&mut self) {
         // the Updating window is locked while it works (the drawing's `locked: () => upLock`)
         if !self.upd.as_ref().is_some_and(UpdUi::shown) {
+            // Order 136: Esc / a click beside the "Update available" window = Not now
+            self.not_now();
             self.pop = Pop::None;
             self.toast = None;
         }
@@ -851,8 +907,9 @@ impl Page for Settings {
             Pop::Review(k, _, l) => format!("review:{k}:{}", l.iter().filter(|x| x.ticked).count()),
         };
         let upd = self.upd.as_ref().map(|u| format!("{}:{}:{}/{}{}", u.ver, u.stage, u.done, u.total, if u.cancel_asked { ":cancel" } else { "" })).unwrap_or_else(|| "-".into());
+        let ask = self.ask.as_ref().map(|a| format!("{}:{}", a.rel.version, a.notes.len())).unwrap_or_else(|| "-".into());
         format!(
-            "start={} theme={} glass={} version={} about={:?} checking={} upd={} pop={} toast={:?} reqs={:?} {}",
+            "start={} theme={} glass={} version={} about={:?} checking={} upd={} ask={} pop={} toast={:?} reqs={:?} {}",
             self.start_on,
             THEMES[self.theme],
             self.glass.id(),
@@ -860,6 +917,7 @@ impl Page for Settings {
             self.ab,
             self.checking,
             upd,
+            ask,
             pop,
             self.toast.as_ref().map(|t| t.0.as_str()).unwrap_or(""),
             self.reqs,
@@ -979,21 +1037,90 @@ impl Settings {
             1 => ("Installing\u{2026}".to_string(), String::new()),
             _ => ("Restarting Boyler Utilities\u{2026}".to_string(), String::new()),
         };
-        let head = El::row()
-            .center()
-            .gap(12.0)
-            .margin(2.0, 0.0, 14.0, 0.0)
-            .child(app_icon(40.0))
-            .child(
-                El::col()
-                    .child(El::text(format!("Boyler Utilities {}", u.ver), Font::new(13.5, 600), FG(), lh(13.5, 1.35)))
-                    .child(El::text(format!("You have {}", self.version), Font::new(11.5, 400), FG2(), lh(11.5, 1.35)).margin(1.0, 0.0, 0.0, 0.0)),
-            );
+        let head = upd_head(&u.ver, &format!("You have {}", self.version));
         let bar = progress::bar(cx, sub(K_UPD, "bar"), if u.stage == 0 { Some(share) } else { None });
         let cancel = button::cbtn_sized(cx, K_UPD_NO, "Cancel", Kind::Ghost, button::DFT, false, 76.0);
         let dft = El::row().justify(JustifyContent::FLEX_END).gap(8.0).margin(14.0, 0.0, 0.0, 0.0).child(if u.stage == 0 { cancel } else { cancel.opacity(0.0).no_hit() });
         dialog::dialog(cx, K_UPD, 340.0, "Updating\u{2026}", vec![head, bar, progress::status(&status, &right), dft], vec![], false, u.opened_at)
     }
+
+    /// Order 136 (update-ask-v1): the "Update available" window - the Updating window's box (`.upddlg` 340 px) WITH the ×,
+    /// its head row ("You have <yours> · <size> MB"), "What's new" `.askh{margin:0 0 7px;font-size:12px;font-weight:600;
+    /// color:var(--fg2)}`, the short notes `.askl{display:flex;flex-direction:column;gap:6px}` `.askl li{position:relative;
+    /// padding-left:14px;font-size:12.5px;line-height:1.35}` `.askl li::before{left:2px;top:.52em;width:4px;height:4px;
+    /// border-radius:50%;background:var(--acc)}` (no notes = no "What's new" part), then Not now + Update (accent):
+    /// `#sw .askdlg .dft{margin-top:16px}` `#sw .upddlg .dft .cbtn{min-width:76px}`.
+    fn asking(&self, cx: &mut Cx, a: &AskUi) -> El {
+        let size = a.rel.asset.size;
+        let small = if size > 0 { format!("You have {} \u{b7} {:.1} MB", self.version, size as f64 / 1e6) } else { format!("You have {}", self.version) };
+        let mut body = vec![upd_head(&a.rel.version.to_string(), &small)];
+        if !a.notes.is_empty() {
+            body.push(El::text("What\u{2019}s new", Font::new(12.0, 600), FG2(), lh(12.0, 1.35)).margin(0.0, 0.0, 7.0, 0.0));
+            let f = Font::new(12.5, 400);
+            let line_h = lh(12.5, 1.35);
+            let items = a.notes.iter().map(|n| {
+                let dot = El::paint(|g: &Gfx, (x, y, _, _)| g.fill_circle(x + 2.0, y + 2.0, 2.0, ACC())).size(4.0, 4.0).abs(2.0, 12.5 * 0.52, f32::NAN, f32::NAN).no_hit();
+                El::block().pad(0.0, 0.0, 0.0, 14.0).child(El::text(two_lines(cx.g, n, f, NOTE_W), f, FG(), line_h).wrapping()).child(dot)
+            });
+            body.push(El::col().items(AlignItems::STRETCH).gap(6.0).children(items));
+        }
+        let no = button::cbtn_sized(cx, sub(K_UPA, "no"), "Not now", Kind::Ghost, button::DFT, false, 76.0);
+        let go = button::cbtn_sized(cx, sub(K_UPA, "go"), "Update", Kind::Primary, button::DFT, false, 76.0);
+        body.push(El::row().justify(JustifyContent::FLEX_END).gap(8.0).margin(16.0, 0.0, 0.0, 0.0).child(no).child(go));
+        dialog::dialog(cx, K_UPA, 340.0, "Update available", body, vec![], true, a.opened_at)
+    }
+}
+
+/// The width of a short note's text: the 340 px window less its 18 px sides and the list's 14 px `padding-left`.
+const NOTE_W: f32 = 340.0 - 36.0 - 14.0;
+
+/// Order 136: a short note shown at most 2 lines high (then "…"): its first two wrapped lines, the second cut at a word
+/// (or a letter, for one long word) so that it fits with the "…".
+fn two_lines(g: &Gfx, s: &str, f: Font, w: f32) -> String {
+    let t = crate::ui::el::Text { s: s.to_string(), font: f, color: FG(), lh: 0.0, wrap: crate::ui::el::Wrap::Wrap, align: crate::gfx::Align::Left, underline: false };
+    let lines = crate::ui::lay::wrap_lines(g, &t, w);
+    // a word wider than the line (a link) is never broken by the wrap: it is cut with "…" so it stays inside the window
+    let fit = |l: &str| {
+        if g.text_width(l, f) <= w + 0.01 {
+            return l.to_string();
+        }
+        let mut c = l.to_string();
+        while !c.is_empty() && g.text_width(&format!("{c}\u{2026}"), f) > w {
+            c.pop();
+        }
+        format!("{}\u{2026}", c.trim_end())
+    };
+    if lines.len() <= 2 {
+        if lines.iter().all(|l| g.text_width(l, f) <= w + 0.01) {
+            return s.to_string();
+        }
+        return lines.iter().map(|l| fit(l)).collect::<Vec<_>>().join("\n");
+    }
+    let mut second = format!("{} {}", lines[1], lines[2]);
+    while !second.is_empty() && g.text_width(&format!("{second}\u{2026}"), f) > w {
+        match second.rfind(' ') {
+            Some(i) if i > 0 => second.truncate(i),
+            _ => {
+                second.pop();
+            }
+        }
+    }
+    format!("{}\n{}\u{2026}", fit(&lines[0]), second.trim_end())
+}
+
+/// The head row of the Updating / Update available windows: `.upd{display:flex;align-items:center;gap:12px;margin:2px 0 14px}`
+/// = the app icon (40 px) + `.upd b` "Boyler Utilities <new>" + `.upd small` (`margin-top:1px;font-size:11.5px;color:var(--fg2)`).
+fn upd_head(ver: &str, small: &str) -> El {
+    El::row()
+        .center()
+        .gap(12.0)
+        .margin(2.0, 0.0, 14.0, 0.0)
+        .child(app_icon(40.0))
+        .child(
+            El::col()
+                .child(El::text(format!("Boyler Utilities {ver}"), Font::new(13.5, 600), FG(), lh(13.5, 1.35)))
+                .child(El::text(small, Font::new(11.5, 400), FG2(), lh(11.5, 1.35)).margin(1.0, 0.0, 0.0, 0.0)),
+        )
 }
 
 /// A shortcuts row: `.row.sc{cursor:pointer;transition:background-color .12s ease}` `.sc:hover{background:var(--hov)}`

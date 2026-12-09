@@ -6,6 +6,9 @@
 //!   "Steam's layout" and "Back to how your PC was" ([`ControllerService`]). Steam re-reads a game's layout when the game
 //!   window gets focus (measured live Oct 8), so no Steam restart is needed. The app never closes, restarts or starts Steam
 //!   (Order 101: a restart made Steam reload the game's layout from the cloud and rewrite the user's own file).
+//!   Order 137: a game with no layout entry yet (no `configset_controller_<type>.vdf` at all with a DualShock 4 nobody
+//!   changed in Steam) is listed too; its first change makes Steam's official layout for that pad type the user's own copy
+//!   when Steam's app cache names it for sure ([`appinfo`]), else the tab says "change it once in Steam".
 //! - **This controller · all games**: Steam's `preferences_<serial>.vdf` ([`prefs`]).
 //! - **Controllers**: the connected ones, their type and battery ([`os::PadOs`]).
 //! - **Live view**: sticks, buttons, triggers of the selected controller while the page is open ([`live::LiveView`]).
@@ -13,6 +16,7 @@
 //! The OS layer sits behind [`os::SteamOs`] / [`os::PadOs`]: the real Windows code ([`real`]) and a fake for tests
 //! ([`fake`]). Nothing here ever sends anything TO a controller.
 
+pub mod appinfo;
 pub mod binding;
 pub mod binvdf;
 pub mod error;

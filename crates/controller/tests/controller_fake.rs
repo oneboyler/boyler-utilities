@@ -43,8 +43,11 @@ fn finds_steam_the_account_and_the_games() {
     assert!(matches!(s.game("413080", EDGE), Err(Error::DesktopNotAFile)));
     assert!(matches!(s.game("desktop", EDGE), Err(Error::DesktopNotAFile)));
     assert!(matches!(s.game("999", EDGE), Err(Error::NoLayoutFile(_))));
-    // no xbox layouts in this fake Steam: an empty list, not an error
-    assert!(s.games(PadKind::Xbox).unwrap().is_empty());
+    // no xbox layouts in this fake Steam: not an error - Order 137: the installed games + the shortcut are listed with no
+    // entry yet (was: an empty list)
+    let xbox = s.games(PadKind::Xbox).unwrap();
+    assert_eq!(xbox.len(), 3);
+    assert!(xbox.iter().all(|g| matches!(g.source, LayoutSource::NoEntry(_))));
 }
 
 #[test]

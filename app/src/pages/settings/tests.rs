@@ -33,6 +33,36 @@ fn run(s: &mut Settings, until: impl Fn(&Settings) -> bool, mut now: f64) -> f64
     panic!("never got there: {}", s.describe());
 }
 
+/// Order 136: Check for updates -> the "Update available" window (nothing downloaded) -> Update -> the Updating window.
+fn check_and_update(s: &mut Settings, g: &Gfx, now: f64) -> f64 {
+    ev(s, g, Ev::Click(K_CHECK), now);
+    let now = run(s, |s| s.ask.is_some(), now);
+    ev(s, g, Ev::Click(sub(K_UPA, "go")), now);
+    assert!(s.upd.is_some(), "Update opens the Updating window: {}", s.describe());
+    now
+}
+
+/// Every text of an element, in order (the About line is a row: "v0.2.0 is out" + the rest).
+fn texts(e: &El) -> String {
+    let own = match &e.content {
+        crate::ui::el::Content::Text(t) => t.s.clone(),
+        _ => String::new(),
+    };
+    e.children.iter().fold(own, |acc, c| acc + &texts(c))
+}
+
+fn about(s: &Settings) -> String {
+    let g = Gfx::new(1.0);
+    let mut st = CssState::default();
+    let mut cx = Cx::new(0.0, false, &g, &mut st);
+    texts(&s.about_line(&mut cx))
+}
+
+/// The fake server's "newest release" URL (the only one a check asks for).
+fn api_url() -> String {
+    format!("https://api.github.com/repos/{}/releases/latest", update::FAKE_REPO)
+}
+
 #[test]
 fn opening_never_asks_for_updates() {
     let s = page(false);
@@ -65,14 +95,38 @@ fn updates_and_links_use_the_public_repo() {
     assert_eq!(VERSION, env!("CARGO_PKG_VERSION"), "the shown version is the package version (no hard-coded copy to forget on a bump)");
 }
 
+/// Order 136: a check that finds a newer version downloads NOTHING - the "Update available" window asks (the release's short
+/// notes); Update -> the Updating window, as before (download, install, restart).
 #[test]
-fn a_new_version_updates_itself_through_the_updating_window() {
+fn a_new_version_asks_first_then_updates_through_the_updating_window() {
     let g = Gfx::new(1.0);
     let mut s = page(false);
     s.driver = Some(Driver::fake("0.1.0", std::time::Duration::ZERO));
     ev(&mut s, &g, Ev::Click(K_CHECK), 0.0);
     assert!(s.checking);
-    let now = run(&mut s, |s| s.upd.is_some(), 0.0);
+    let now = run(&mut s, |s| !s.checking, 0.0);
+    // the window asks; nothing was requested from the file's URL, no download runs
+    let a = s.ask.clone().unwrap_or_else(|| panic!("the Update available window: {}", s.describe()));
+    assert_eq!(a.rel.version.to_string(), "0.2.0");
+    assert_eq!(a.notes, vec!["OBS: click a scene in OBS and it gets its own resolution and FPS", "Audio: New apps volume is off unless you turn it on", "Apps keep the volume you gave them"]);
+    assert!(s.upd.is_none() && !s.driver.as_ref().unwrap().busy, "{}", s.describe());
+    assert_eq!(s.driver.as_ref().unwrap().requests(), vec![api_url()], "only the release was asked for, never its file");
+    assert_eq!(s.ab, AbLine::Available("0.2.0".into()));
+    assert_eq!(about(&s), "v0.2.0 is out");
+    let mut st = CssState::default();
+    let mut cx = Cx::new(now, false, &g, &mut st);
+    let w = s.popup(&mut cx).expect("the window is shown");
+    let t = texts(&w);
+    for want in ["Update available", "Boyler Utilities 0.2.0", &format!("You have {VERSION} \u{b7} 31.8 MB"), "What\u{2019}s new", "Not now", "Update"] {
+        assert!(t.contains(want), "{want:?} in {t:?}");
+    }
+    assert!(!t.contains("long notes"), "only the short notes: {t:?}");
+    // a second Check while it asks does nothing
+    ev(&mut s, &g, Ev::Click(K_CHECK), now);
+    assert!(!s.checking && s.ask.is_some());
+    // Update -> the Updating window
+    ev(&mut s, &g, Ev::Click(sub(K_UPA, "go")), now);
+    assert!(s.ask.is_none() && s.upd.is_some(), "{}", s.describe());
     assert_eq!(s.ab, AbLine::Updating("0.2.0".into()));
     // the window is locked while it works
     s.popup_dismiss();
@@ -92,6 +146,155 @@ fn a_new_version_updates_itself_through_the_updating_window() {
     ev(&mut s, &g, Ev::Click(K_CHECK), 1e6);
     run(&mut s, |s| !s.checking, 1e6);
     assert_eq!(s.ab, AbLine::Newest);
+    assert!(s.ask.is_none(), "the newest asks nothing");
+}
+
+/// Order 136: Not now, ×, Esc (the frame closes a page's popup with `popup_dismiss`) or a click beside the window: it
+/// closes, nothing was downloaded, the About line says "not updated" and the button "Check for updates" again; a new click
+/// checks again and asks again. A click on the window itself closes nothing; a menu close downloads nothing either.
+#[test]
+fn not_now_and_every_dismiss_download_nothing_and_a_new_check_asks_again() {
+    let g = Gfx::new(1.0);
+    let mut s = page(false);
+    s.driver = Some(Driver::fake("0.1.0", std::time::Duration::ZERO));
+    let mut now = 0.0;
+    let gone = |s: &Settings, n: usize| {
+        assert!(s.ask.is_none() && s.upd.is_none() && !s.checking, "{}", s.describe());
+        let d = s.driver.as_ref().unwrap();
+        assert!(!d.busy);
+        assert_eq!(d.requests(), vec![api_url(); n], "only the release was asked for, never its file");
+        assert_eq!(d.installer.as_ref().unwrap().plans.lock().unwrap().len(), 0);
+    };
+    let dismiss: [(&str, &dyn Fn(&mut Settings, f64)); 4] = [
+        ("Not now", &|s, now| ev(s, &g, Ev::Click(sub(K_UPA, "no")), now)),
+        ("x", &|s, now| ev(s, &g, Ev::Click(sub(K_UPA, "x")), now)),
+        ("Esc", &|s, _| s.popup_dismiss()),
+        ("beside", &|s, now| ev(s, &g, Ev::Click(sub(K_UPA, "out")), now)),
+    ];
+    for (i, (what, d)) in dismiss.iter().enumerate() {
+        ev(&mut s, &g, Ev::Click(K_CHECK), now);
+        assert!(s.checking, "{what}: a new click checks again");
+        now = run(&mut s, |s| s.ask.is_some(), now);
+        assert_eq!(s.ab, AbLine::Available("0.2.0".into()), "{what}: asks again");
+        ev(&mut s, &g, Ev::Click(sub(K_UPA, "win")), now);
+        assert!(s.ask.is_some(), "a click on the window itself closes nothing");
+        d(&mut s, now);
+        let mut st = CssState::default();
+        let mut cx = Cx::new(now, false, &g, &mut st);
+        assert!(s.popup(&mut cx).is_none(), "{what} closes the window");
+        assert_eq!(s.ab, AbLine::NotUpdated("0.2.0".into()));
+        assert_eq!(about(&s), "v0.2.0 is out \u{b7} not updated");
+        gone(&s, i + 1);
+    }
+    let mut st = CssState::default();
+    let mut cx = Cx::new(now, false, &g, &mut st);
+    let all: String = s.build(&mut cx).iter().map(texts).collect();
+    assert!(all.contains("Check for updates") && !all.contains("Updating\u{2026}"), "{all}");
+    // the menu closes while it asks
+    ev(&mut s, &g, Ev::Click(K_CHECK), now);
+    now = run(&mut s, |s| s.ask.is_some(), now);
+    s.close();
+    s.open(&Env { test: true, ..Env::default() }, now);
+    gone(&s, 5);
+}
+
+/// Review: the page's own Reset popup opened while it checks goes when the window opens (one window at a time).
+#[test]
+fn the_window_replaces_a_reset_popup_opened_while_checking() {
+    let g = Gfx::new(1.0);
+    let mut s = page(false);
+    s.driver = Some(Driver::fake("0.1.0", std::time::Duration::ZERO));
+    ev(&mut s, &g, Ev::Click(K_CHECK), 0.0);
+    s.pop = Pop::Ask((0.0, 0.0, 10.0, 10.0));
+    run(&mut s, |s| s.ask.is_some(), 0.0);
+    assert!(matches!(s.pop, Pop::None), "{}", s.describe());
+}
+
+/// The window's sample: 1.2.4 over the drawing's 1.2.3, 31.8 MB, these notes.
+fn sample_ask(notes: &[&str]) -> AskUi {
+    let rel = ReleaseInfo {
+        version: bu_updater::Version::parse("1.2.4").unwrap(),
+        tag: "v1.2.4".into(),
+        title: "Boyler Utilities 1.2.4".into(),
+        notes: String::new(),
+        page_url: String::new(),
+        asset: bu_updater::AssetInfo { name: "BoylerUtilities.exe".into(), size: update::FAKE_SIZE, url: "https://example.invalid/x.exe".into(), sha256: None },
+    };
+    AskUi { rel, notes: notes.iter().map(|n| n.to_string()).collect(), opened_at: -1e6 }
+}
+
+const DRAWING_NOTES: [&str; 3] = ["OBS: click a scene in OBS and it gets its own resolution and FPS", "Audio: New apps volume is off unless you turn it on", "Apps keep the volume you gave them"];
+
+/// Order 136: the "Update available" window where Chromium puts it (update-ask-v1, its sample): `.dlg.mdlg.upddlg.askdlg`
+/// at (130, 123.1563) 340 x 273.6875 in the 600 x 520 window; from its top: the head row 55 (40 high), "What's new" 109
+/// (16.1875), the list 132.1875 (79.5 = 33.75 + 16.875 + 16.875 + two 6 px gaps), the buttons 227.6875 (Update at x 376,
+/// 76 x 30; Not now 81.6875 wide, 8 px left of it), the × at (431, 136.1563) 28 x 28.
+#[test]
+fn the_update_available_window_matches_the_drawing() {
+    let g = Gfx::new(1.0);
+    let mut s = page(true);
+    s.version = "1.2.3".into();
+    s.ask = Some(sample_ask(&DRAWING_NOTES));
+    let mut st = CssState::default();
+    let mut cx = Cx::new(0.0, false, &g, &mut st);
+    let p = s.popup(&mut cx).expect("the window");
+    assert!(texts(&p).contains("You have 1.2.3 \u{b7} 31.8 MB"));
+    let laid = Laid::new(&g, El::block().w(600.0).h(520.0).child(p), 600.0, Some(520.0));
+    let near = |a: f32, b: f32, tol: f32| (a - b).abs() < tol;
+    let dlg = laid.rect_of(sub(K_UPA, "win")).expect("the window");
+    assert!(near(dlg.0, 130.0, 0.02) && near(dlg.1, 123.1563, 0.02) && near(dlg.2, 340.0, 0.02) && near(dlg.3, 273.6875, 0.02), "dialog {dlg:?}");
+    let find = |w: f32, h: f32| laid.nodes.iter().find(|n| near(n.rect.2, w, 0.02) && near(n.rect.3, h, 0.02)).map(|n| n.rect);
+    for (what, w, h, top) in [("head", 304.0, 40.0, 55.0), ("What's new", 304.0, 16.1875, 109.0), ("list", 304.0, 79.5, 132.1875), ("note 1", 304.0, 33.75, 132.1875)] {
+        let r = find(w, h).unwrap_or_else(|| panic!("{what} {w} x {h}"));
+        assert!(near(r.0, 148.0, 0.02) && near(r.1 - dlg.1, top, 0.02), "{what} {r:?}");
+    }
+    let go = laid.rect_of(sub(K_UPA, "go")).expect("Update");
+    assert!(near(go.0, 376.0, 0.02) && near(go.1 - dlg.1, 227.6875, 0.02) && near(go.2, 76.0, 0.02) && near(go.3, 30.0, 0.02), "Update {go:?}");
+    let no = laid.rect_of(sub(K_UPA, "no")).expect("Not now");
+    assert!(near(no.0 + no.2, 368.0, 0.02) && near(no.1, go.1, 0.02) && near(no.2, 81.6875, 0.6), "Not now {no:?}");
+    let x = laid.rect_of(sub(K_UPA, "x")).expect("the x");
+    assert!(near(x.0, 431.0, 0.02) && near(x.1, 136.1563, 0.02) && near(x.2, 28.0, 0.02), "x {x:?}");
+}
+
+/// Order 136: a note is at most 2 lines high (then "…"); no short notes = no "What's new" part (the buttons move up).
+#[test]
+fn a_long_note_shows_two_lines_and_no_notes_no_whats_new() {
+    let g = Gfx::new(1.0);
+    let f = Font::new(12.5, 400);
+    assert_eq!(two_lines(&g, DRAWING_NOTES[0], f, NOTE_W), DRAWING_NOTES[0], "2 lines stay whole");
+    let long = "Display: the vibrance of every monitor is kept when a game starts and comes back when it ends, also after a restart of the PC";
+    let t = two_lines(&g, long, f, NOTE_W);
+    let lines: Vec<&str> = t.split('\n').collect();
+    assert_eq!(lines.len(), 2, "{t:?}");
+    assert!(lines[1].ends_with('\u{2026}') && long.starts_with(&format!("{} {}", lines[0], lines[1].trim_end_matches('\u{2026}'))), "{t:?}");
+    assert!(lines.iter().all(|l| g.text_width(l, f) <= NOTE_W + 0.01), "{t:?}");
+    // one long word: cut at a letter
+    let word = "x".repeat(200);
+    let t = two_lines(&g, &format!("a {word} b"), f, NOTE_W);
+    assert!(t.ends_with('\u{2026}') && t.split('\n').all(|l| g.text_width(l, f) <= NOTE_W + 0.01), "{t:?}");
+    // review: a link wider than the line in a note of 2 lines is cut too (the wrap never breaks a word)
+    let link = format!("Fixed https://github.com/oneboyler/boyler-utilities/issues/{}", "1234567890".repeat(4));
+    let t = two_lines(&g, &link, f, NOTE_W);
+    assert!(t.split('\n').count() <= 2 && t.contains('\u{2026}') && t.split('\n').all(|l| g.text_width(l, f) <= NOTE_W + 0.01), "{t:?}");
+    let t = two_lines(&g, &format!("{link} and more words after it to make a third line of text here"), f, NOTE_W);
+    assert!(t.split('\n').count() == 2 && t.split('\n').all(|l| g.text_width(l, f) <= NOTE_W + 0.01), "{t:?}");
+    let lay = |notes: &[&str]| {
+        let mut s = page(true);
+        s.version = "1.2.3".into();
+        s.ask = Some(sample_ask(notes));
+        let mut st = CssState::default();
+        let mut cx = Cx::new(0.0, false, &g, &mut st);
+        let p = s.popup(&mut cx).unwrap();
+        let t = texts(&p);
+        let laid = Laid::new(&g, El::block().w(600.0).h(520.0).child(p), 600.0, Some(520.0));
+        (t, laid.rect_of(sub(K_UPA, "win")).unwrap(), laid.rect_of(sub(K_UPA, "go")).unwrap(), laid.nodes.iter().filter(|n| (n.rect.3 - 33.75).abs() < 0.02 && (n.rect.2 - 304.0).abs() < 0.02).count())
+    };
+    let (t, _, _, two_high) = lay(&[long, "short"]);
+    assert!(t.contains('\u{2026}') && two_high == 1, "the long note is 2 lines high: {t:?}");
+    let (t, dlg, go, _) = lay(&[]);
+    assert!(!t.contains("What\u{2019}s new"), "{t:?}");
+    // head (55 + 40) + its 14 px margin + the buttons' 16 px
+    assert!((go.1 - dlg.1 - 125.0).abs() < 0.02, "{go:?} {dlg:?}");
 }
 
 #[test]
@@ -99,8 +302,8 @@ fn cancel_stops_the_download_and_says_so() {
     let g = Gfx::new(1.0);
     let mut s = page(false);
     s.driver = Some(Driver::fake("0.1.0", std::time::Duration::from_millis(40)));
-    ev(&mut s, &g, Ev::Click(K_CHECK), 0.0);
-    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.done > 0), 0.0);
+    let now = check_and_update(&mut s, &g, 0.0);
+    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.done > 0), now);
     ev(&mut s, &g, Ev::Click(K_UPD_NO), now);
     // the window closes at once; "cancelled" waits for update()'s own answer
     let mut st = CssState::default();
@@ -121,8 +324,7 @@ fn ok_after_cancel_still_finishes_the_update() {
     let g = Gfx::new(1.0);
     let mut s = page(false);
     s.driver = Some(Driver::fake("0.1.0", std::time::Duration::ZERO));
-    ev(&mut s, &g, Ev::Click(K_CHECK), 0.0);
-    let now = run(&mut s, |s| s.upd.is_some(), 0.0);
+    let now = check_and_update(&mut s, &g, 0.0);
     // the worker finishes (staged) before the page has read a single progress message: the Cancel below comes too late
     for _ in 0..5000 {
         if s.driver.as_ref().unwrap().is_spent() {
@@ -153,8 +355,8 @@ fn closing_the_tab_while_installing_keeps_the_update() {
     let g = Gfx::new(1.0);
     let mut s = page(false);
     s.driver = Some(Driver::fake("0.1.0", std::time::Duration::ZERO));
-    ev(&mut s, &g, Ev::Click(K_CHECK), 0.0);
-    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.stage == 1), 0.0);
+    let now = check_and_update(&mut s, &g, 0.0);
+    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.stage == 1), now);
     s.close();
     let kept = |f: &dyn Fn(&Kept) -> bool| KEPT.with(|c| c.borrow().as_ref().is_some_and(f));
     assert!(kept(&|k| k.upd.as_ref().is_some_and(|u| u.shown())), "kept, not cancelled");
@@ -184,8 +386,8 @@ fn check_waits_while_a_cancelled_update_is_still_ending() {
     let mut s = page(false);
     // slow fake: 200 ms per 256 KB chunk, so the cancel is seen at the next chunk
     s.driver = Some(Driver::fake("0.1.0", std::time::Duration::from_millis(200)));
-    ev(&mut s, &g, Ev::Click(K_CHECK), 0.0);
-    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.done > 0), 0.0);
+    let now = check_and_update(&mut s, &g, 0.0);
+    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.done > 0), now);
     s.close();
     s.open(&Env { test: true, ..Env::default() }, now);
     assert_eq!(s.ab, AbLine::Cancelling("0.2.0".into()));
@@ -195,7 +397,9 @@ fn check_waits_while_a_cancelled_update_is_still_ending() {
     assert_eq!(s.ab, AbLine::Cancelled("0.2.0".into()));
     ev(&mut s, &g, Ev::Click(K_CHECK), now);
     assert!(s.checking, "Check works again once the update has ended");
-    run(&mut s, |s| s.upd.is_some(), now);
+    let now = run(&mut s, |s| s.ask.is_some(), now);
+    ev(&mut s, &g, Ev::Click(sub(K_UPA, "go")), now);
+    assert!(s.upd.is_some());
     s.cancel_update();
     run(&mut s, |s| s.upd.is_none(), now);
 }
@@ -370,8 +574,8 @@ fn closing_the_menu_keeps_the_one_updater_and_its_update() {
     let mut s = page(false);
     s.driver = Some(Driver::fake("0.1.0", std::time::Duration::from_millis(200)));
     let inst = s.driver.as_ref().unwrap().installer.clone().unwrap();
-    ev(&mut s, &g, Ev::Click(K_CHECK), 0.0);
-    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.done > 0), 0.0);
+    let now = check_and_update(&mut s, &g, 0.0);
+    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.done > 0), now);
     drop(s);
     let mut s = reopen();
     assert!(Arc::ptr_eq(&inst, s.driver.as_ref().unwrap().installer.as_ref().unwrap()), "the same updater");
@@ -382,7 +586,7 @@ fn closing_the_menu_keeps_the_one_updater_and_its_update() {
     // 2) the menu closes during "Installing…": nothing is cancelled, the Ok is acted on in the next menu
     s.driver = Some(Driver::fake("0.1.0", std::time::Duration::ZERO));
     let inst = s.driver.as_ref().unwrap().installer.clone().unwrap();
-    ev(&mut s, &g, Ev::Click(K_CHECK), now);
+    let now = check_and_update(&mut s, &g, now);
     let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.stage == 1), now);
     drop(s);
     for _ in 0..5000 {
@@ -743,6 +947,97 @@ fn licences_png() {
     }
 }
 
+/// Order 136: the picture of the "Update available" window to look at beside update-ask-v1_close.png: a test copy (fakes
+/// only, nothing on screen) on Settings scrolled to About, Check for updates clicked; the fake server's 0.2.0 over "1.2.3".
+/// Plain dark desk (the window's glass only needs something behind it).
+/// `BU_ASK_SHOT=<out.png> cargo test -p bu-app update_ask_png -- --ignored`
+#[test]
+#[ignore]
+fn update_ask_png() {
+    use crate::gfx::CssColor;
+    use crate::ui::{Frame, Ui, RADIUS, WIN_H, WIN_W};
+    let out_path = std::env::var("BU_ASK_SHOT").expect("set BU_ASK_SHOT=<out.png>");
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+    }
+    crate::testmode::set(true, false);
+    let (sw, sh) = (1920, 1080);
+    let mut desk = crate::gfx::new_surface(sw, sh).unwrap();
+    desk.canvas().clear(skia_safe::Color::from_rgb(0x12, 0x1b, 0x2e));
+    let dimg = desk.image_snapshot();
+    let (wx, wy) = (sw as f32 - 12.0 - WIN_W, sh as f32 - 48.0 - 12.0 - WIN_H);
+    let g = Gfx::new(1.0);
+    let icons = crate::icons::Icons::new();
+    // the page opens with what was kept: "You have 1.2.3", a fake server whose 0.2.0 is newer
+    KEPT.with(|c| {
+        *c.borrow_mut() = Some(Kept { theme: 0, glass: GlassStyle::Liquid, version: "1.2.3".into(), driver: Some(Driver::fake("0.1.0", std::time::Duration::ZERO)), ab: AbLine::NotChecked, checking: false, upd: None })
+    });
+    let mut now = 5000.0;
+    let mut ui = Ui::new(false, true, 0.0);
+    let step = |ui: &mut Ui, now: &mut f64| {
+        for _ in 0..40 {
+            *now += 50.0;
+            ui.update(*now);
+            let f = Frame { g: &g, icons: &icons, now: *now };
+            let mut s = crate::gfx::new_surface(WIN_W as i32, WIN_H as i32).unwrap();
+            g.begin(s.canvas());
+            ui.draw_pages(&f);
+            g.end();
+        }
+        ui.mouse_leave(*now);
+        ui.update(*now);
+    };
+    step(&mut ui, &mut now);
+    ui.show_tab(crate::ui::tab_index("set").unwrap(), now);
+    step(&mut ui, &mut now);
+    ui.scroll_now(2000.0, now);
+    step(&mut ui, &mut now);
+    ui.click("el:set.check", now);
+    for _ in 0..2500 {
+        now += 2.0;
+        ui.update(now);
+        if ui.describe().contains(" ask=0.2.0") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    step(&mut ui, &mut now);
+    assert!(ui.popup_open(), "the window never opened: {}", ui.describe());
+    let f = Frame { g: &g, icons: &icons, now };
+    let mut page = crate::gfx::new_surface(WIN_W as i32, WIN_H as i32).unwrap();
+    g.begin(page.canvas());
+    ui.draw_pages(&f);
+    g.end();
+    let base = page.image_snapshot();
+    let mut out = crate::gfx::new_surface(sw, sh).unwrap();
+    out.canvas().draw_image(&dimg, (0, 0), None);
+    g.begin(out.canvas());
+    let gn = crate::ui::glass_numbers();
+    g.backdrop(&dimg, wx, wy, WIN_W, WIN_H, RADIUS, gn.blur_px, &[CssColor::Saturate(gn.saturate), CssColor::Brightness(gn.brightness)]);
+    g.end();
+    let mut win = crate::gfx::new_surface(sw, sh).unwrap();
+    g.begin(win.canvas());
+    g.cv().translate((wx, wy));
+    ui.draw_rim(&g);
+    ui.draw_caps(&f);
+    ui.draw_pages(&f);
+    ui.draw_edge(&g);
+    ui.draw_dock(&f);
+    ui.draw_dock_overlays(&f, &base);
+    ui.draw_page_scrollbar(&f, &base);
+    g.end();
+    out.canvas().draw_image(win.image_snapshot(), (0, 0), None);
+    let b = out.image_snapshot();
+    g.begin(out.canvas());
+    g.cv().translate((wx, wy));
+    ui.draw_popup(&f, &b);
+    g.end();
+    let crop = out.image_snapshot_with_bounds(skia_safe::IRect::from_xywh(wx as i32 - 8, wy as i32 - 8, WIN_W as i32 + 16, WIN_H as i32 + 16)).unwrap();
+    let mut cs = crate::gfx::new_surface(crop.width(), crop.height()).unwrap();
+    cs.canvas().draw_image(&crop, (0, 0), None);
+    crate::png::save_png(&crate::png::from_surface(&mut cs), &out_path).expect("save");
+}
+
 /// The pointer resting at (x, y) while the frame runs (hover transitions end).
 fn step_hover(ui: &mut crate::ui::Ui, now: &mut f64, g: &Gfx, icons: &crate::icons::Icons, x: f32, y: f32) {
     for _ in 0..20 {
@@ -763,8 +1058,8 @@ fn the_updating_window_still_cancels_over_licences() {
     let g = Gfx::new(1.0);
     let mut s = page(false);
     s.driver = Some(Driver::fake("0.1.0", std::time::Duration::from_millis(200)));
-    ev(&mut s, &g, Ev::Click(K_CHECK), 0.0);
-    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.done > 0), 0.0);
+    let now = check_and_update(&mut s, &g, 0.0);
+    let now = run(&mut s, |s| s.upd.as_ref().is_some_and(|u| u.done > 0), now);
     ev(&mut s, &g, Ev::Click(K_LIC), now);
     assert!(s.describe().contains("lic=list:"), "{}", s.describe());
     ev(&mut s, &g, Ev::Click(K_UPD_NO), now);
@@ -781,11 +1076,20 @@ fn at_rest_the_page_asks_for_no_frames() {
     let mut s = page(false);
     assert!(!s.tick(0.0), "nothing moves");
     assert!(s.wake_at(0.0).is_none());
-    // the fake's check finds v0.2.0 and the update starts on its own; run until update() has answered
+    // the fake's check finds v0.2.0: the window asks (Order 136), Update starts it; run until update() has answered
     s.driver = Some(Driver::fake("0.1.0", std::time::Duration::ZERO));
     s.check();
     // (the page clock stays at 0 while the worker answers in real time: no timed step can come due meanwhile)
     let now = 0.0;
+    for _ in 0..3000 {
+        if s.tick(now) && s.ask.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(s.ask.is_some(), "never asked: {}", s.describe());
+    assert!(!s.tick(now) && s.wake_at(now).is_none(), "while it asks: no frames, no wake-up");
+    s.ask_go(now);
     for _ in 0..3000 {
         s.tick(now);
         if s.upd.as_ref().is_some_and(|u| u.ready) {

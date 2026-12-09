@@ -36,6 +36,9 @@ pub fn page_url(releases: bool) -> String {
 pub const FAKE_REPO: &str = "boyler/utilities";
 pub const FAKE_NEW: &str = "0.2.0";
 pub const FAKE_SIZE: u64 = 31_800_000;
+/// Order 136: the fake release's notes (JSON-escaped), written the way every release is from 1.2.4 on: the short `- ` lines
+/// (the drawing's three), a line `---`, then the long notes.
+pub const FAKE_NOTES: &str = r"- **OBS:** click a scene in OBS and it gets its own resolution and FPS\r\n- Audio: New apps volume is off unless you turn it on\r\n- Apps keep the volume you gave them\r\n\r\n---\r\n\r\n## OBS\r\n- the long notes, never in the window";
 
 /// What a worker thread found.
 #[derive(Debug)]
@@ -109,7 +112,7 @@ impl Driver {
         let http = Arc::new(FakeHttp::new().with_chunk(256 * 1024));
         let tag = format!("v{FAKE_NEW}");
         let json = format!(
-            r#"{{"tag_name":"{tag}","name":"Boyler Utilities {FAKE_NEW}","body":"","html_url":"https://github.com/{FAKE_REPO}/releases/tag/{tag}","draft":false,"prerelease":false,"assets":[{{"name":"BoylerUtilities.exe","size":{FAKE_SIZE},"browser_download_url":"https://github.com/{FAKE_REPO}/releases/download/{tag}/BoylerUtilities.exe"}}]}}"#
+            r#"{{"tag_name":"{tag}","name":"Boyler Utilities {FAKE_NEW}","body":"{FAKE_NOTES}","html_url":"https://github.com/{FAKE_REPO}/releases/tag/{tag}","draft":false,"prerelease":false,"assets":[{{"name":"BoylerUtilities.exe","size":{FAKE_SIZE},"browser_download_url":"https://github.com/{FAKE_REPO}/releases/download/{tag}/BoylerUtilities.exe"}}]}}"#
         );
         http.ok(&format!("https://api.github.com/repos/{FAKE_REPO}/releases/latest"), json);
         let inst = Arc::new(FakeInstaller::default());
@@ -187,6 +190,12 @@ impl Driver {
             }
         });
         true
+    }
+
+    /// Tests: the URLs the fake server was asked for (empty for the real updater).
+    #[cfg(test)]
+    pub fn requests(&self) -> Vec<String> {
+        self.fake.as_ref().map(|f| f.0.requests()).unwrap_or_default()
     }
 
     /// `update()` returned Ok: the install step waits for this app to exit; nothing more may run in this app run.

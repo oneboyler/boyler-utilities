@@ -13,7 +13,7 @@ use common::*;
 use std::path::{Path, PathBuf};
 
 const SCRATCH: &str = r"C:\BoylerUtilities-scratch\122";
-const REAL_RL: &str = r"C:\Program Files (x86)\Steam\steamapps\common\Steam Controller Configs\890771142\config\252950\controller_ps5.vdf";
+const REAL_RL: &str = r"C:\Program Files (x86)\Steam\steamapps\common\Steam Controller Configs\123456789\config\252950\controller_ps5.vdf";
 
 /// What Steam's panel shows for a file value (its compound slider: `Math.round((v - min) / (max - min) * 100)`, min 0).
 fn steam_shows(raw: i64, max: i64) -> i64 {

@@ -2052,3 +2052,56 @@ fn order122_pictures() {
     t.click_part(Pid::Stick(Side::Left));
     shot(&mut t, "122_controllers_own_2x", 2.0);
 }
+
+/// Order 137: a friend's real DualShock 4 - "IT DOESNT RECOGNISE PS4 CONTROLLER FOR SQUARE DEADZONE". His Steam (like
+/// the owner's) has no `configset_controller_ps4.vdf`: the tab listed no game for a DualShock 4. Now the installed games are
+/// listed; Rocket League (an official DualShock 4 layout in Steam's app cache) takes Square; Yakuza 0 (none) says
+/// "change it once in Steam" and nothing is written.
+#[test]
+fn a_dualshock_4_without_a_ps4_index_lists_the_games_and_takes_square() {
+    use bu_controller::appinfo::build::{v41, V};
+    let mut t = T::new();
+    let mut f = data::fake_steam();
+    f.running = true;
+    let s = std::path::PathBuf::from(data::STEAM);
+    f.files.lock().unwrap().retain(|k, _| !k.ends_with("configset_controller_ps4.vdf") && !k.ends_with(r"252950\controller_ps4.vdf"));
+    let official = String::from_utf8(f.get(s.join(r"steamapps\workshop\content\241100\1700935741\932716421548274678_legacy.bin")).unwrap()).unwrap();
+    f.put(s.join(r"steamapps\workshop\content\241100\1700935741\932716421548274678_legacy.bin"), official.replace("\"controller_ps5_edge\"", "\"controller_ps4\""));
+    let off = |t: &'static str, b: &'static str| V::B(vec![("controller_type", V::S(t)), ("enabled_branches", V::S(b))]);
+    let rl = V::B(vec![
+        ("common", V::B(vec![("type", V::S("Game"))])),
+        ("config", V::B(vec![("steamcontrollerconfigdetails", V::B(vec![("1587909035", off("controller_generic", "default")), ("1700935741", off("controller_ps4", "default,preview"))]))])),
+    ]);
+    f.put(s.join(r"appcache\appinfo.vdf"), v41(vec![(252950, rl), (638970, V::B(vec![("common", V::B(vec![("type", V::S("Game"))]))]))]));
+    {
+        let slot = t.o().svc.clone();
+        *slot.lock().unwrap() = Some(Ok(data::Svc::Fake(bu_controller::ControllerService::new(f, data::BACKUPS).unwrap())));
+    }
+    t.click(K_DEV);
+    let i = PadKind::ALL.iter().position(|k| *k == PadKind::DualShock4).unwrap();
+    t.click(idx(K_MENU, i));
+    assert_eq!(t.o().kind, PadKind::DualShock4);
+    let names: Vec<String> = t.o().games.iter().map(|g| g.name.clone()).collect();
+    assert_eq!(names, ["Rocket League", "Epic Games Launcher", "Yakuza 0"], "the installed games + the shortcut");
+    assert_eq!(t.o().game().unwrap().name, "Rocket League");
+    assert!(t.o().view.is_some(), "Steam's official DualShock 4 layout is shown");
+    let ps4_index = data::config().join("configset_controller_ps4.vdf");
+    assert!(t.o().svc_do(|s| s.fake_text(&ps4_index)).unwrap().is_none());
+    // Square
+    t.click_part(Pid::Stick(Side::Left));
+    t.click(idx(Open::k("ls.shape"), 2));
+    let own = t.o().svc_do(|s| s.fake_text(&data::config().join(r"252950\controller_ps4.vdf"))).unwrap().expect("the own copy");
+    assert!(own.contains("\"deadzone_shape\"\t\t\"2\""), "{own}");
+    assert!(own.contains("\"progenitor\"\t\t\"workshop://1700935741\""));
+    assert_eq!(t.o().svc_do(|s| s.fake_text(&ps4_index)).unwrap().unwrap(), "\"controller_config\"\n{\n\t\"252950\"\n\t{\n\t\t\"autosave\"\t\t\"1\"\n\t}\n}\n");
+    // Yakuza 0: no official layout listed -> the tab's own words, nothing written
+    t.click(sub(K_PANEL, "x"));
+    let n = t.writes().len();
+    t.click(K_GAME);
+    let y = t.o().games.iter().position(|g| g.name == "Yakuza 0").unwrap();
+    t.click(idx(K_MENU, y));
+    assert_eq!(t.o().game().unwrap().name, "Yakuza 0");
+    assert!(t.o().note.clone().unwrap_or_default().contains("change it once in Steam"), "{:?}", t.o().note);
+    assert!(t.o().view.is_none());
+    assert_eq!(t.writes().len(), n);
+}

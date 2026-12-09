@@ -116,6 +116,39 @@ fn parse_digest(d: Option<&str>) -> Result<Option<String>> {
     }
 }
 
+/// Order 136: the short notes the "Update available" window lists. From 1.2.4 on every release's notes are 2-4 short
+/// `- ` lines, a line that is exactly `---`, then the long notes: the short notes are the `- ` lines ABOVE that line. Notes
+/// without it: all their `- ` lines. At most 5; the simple markdown marks (`**`, backticks, `[text](link)` -> text) are taken
+/// out; a line left empty is skipped. None -> the window has no "What's new" part.
+pub fn short_notes(notes: &str) -> Vec<String> {
+    // (`lines()` drops the "\r" of GitHub's "\r\n"; a rule with spaces after it still counts)
+    let lines: Vec<&str> = notes.lines().map(str::trim_end).collect();
+    let above = lines.iter().position(|l| *l == "---").map_or(&lines[..], |i| &lines[..i]);
+    above.iter().filter_map(|l| l.strip_prefix("- ")).map(plain).filter(|l| !l.is_empty()).take(5).collect()
+}
+
+/// A note without its markdown marks: `**bold**` -> bold, `` `code` `` -> code, `[text](link)` -> text; spaces collapsed.
+fn plain(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('[') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find("](").and_then(|j| after[j + 2..].find(')').map(|k| (j, j + 2 + k))) {
+            Some((j, end)) => {
+                out.push_str(&after[..j]);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("**", "").replace('`', "").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The app is a single Windows program, so the release's Windows file is an `.exe`. Several `.exe`: the one named like the
 /// running app wins, then one whose name starts with the app's name, then one with `win`/`x64` in its name, then the
 /// alphabetically first (so the pick never changes between runs). No `.exe` -> `None`.
@@ -267,5 +300,42 @@ mod tests {
         let p = parse_release(br#"{"tag_name":"v3","name":"","assets":[]}"#).unwrap();
         assert_eq!(p.title, "v3");
         assert_eq!(p.notes, "");
+    }
+
+    // ---- Order 136: the short notes
+
+    #[test]
+    fn short_notes_are_the_dash_lines_above_the_rule() {
+        let notes = "- OBS: click a scene in OBS and it gets its own resolution and FPS\r\n- Audio: New apps volume is off\r\n\r\n---\r\n\r\n## OBS\r\n- the long text\r\n- more long text";
+        assert_eq!(short_notes(notes), vec!["OBS: click a scene in OBS and it gets its own resolution and FPS", "Audio: New apps volume is off"]);
+        // a "---" that is not the whole line is no rule; lines that don't start with "- " are not notes
+        let notes = "Some words first\n- one\n * star\n  - indented\n-no space\n--- not a rule\n- two\n---\n- long";
+        assert_eq!(short_notes(notes), vec!["one", "two"]);
+    }
+
+    #[test]
+    fn short_notes_without_the_rule_are_every_dash_line() {
+        let notes = "## What's new\n- one\ntext\n- two\n\n### Fixes\n- three";
+        assert_eq!(short_notes(notes), vec!["one", "two", "three"]);
+    }
+
+    #[test]
+    fn at_most_five_short_notes() {
+        let notes = (1..=8).map(|i| format!("- note {i}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(short_notes(&notes), vec!["note 1", "note 2", "note 3", "note 4", "note 5"]);
+    }
+
+    #[test]
+    fn no_dash_lines_means_no_short_notes() {
+        assert!(short_notes("").is_empty());
+        assert!(short_notes("Just a sentence.\n\nAnother one.").is_empty());
+        assert!(short_notes("Intro\n---\n- only below the rule").is_empty(), "the rule is there: only the lines above it count");
+        assert!(short_notes("- \n- **``**\n---").is_empty(), "a line left empty is skipped");
+    }
+
+    #[test]
+    fn markdown_marks_are_not_shown() {
+        let notes = "- **OBS:** click a scene in `OBS`\n- See [the guide](https://example.com/guide) for ``more``\n- 2 * 3 stays";
+        assert_eq!(short_notes(notes), vec!["OBS: click a scene in OBS", "See the guide for more", "2 * 3 stays"]);
     }
 }

@@ -320,6 +320,7 @@ fn switches_log_and_windows_defaults_put_everything_to_windows_values() {
     let g = Gfx::new(1.0);
     let mut st = State::default();
     let mut a = page();
+    svc::set_rules(svc::Rules { new_on: true, ..svc::Rules::default() }); // the page starts at the defaults (new apps off)
     click(&mut a, K_KEEP, &g, &mut st);
     let r = rec("keep").expect("an entry");
     assert_eq!((r.label.as_str(), r.was.raw.as_str(), r.now.raw.as_str()), ("Keep my devices", "on", "off"));
@@ -349,6 +350,7 @@ fn the_sample_review_shows_in_test_pictures_only() {
     let g = Gfx::new(1.0);
     let mut st = State::default();
     let mut a = page();
+    svc::set_rules(svc::Rules { new_on: true, ..svc::Rules::default() });
     click(&mut a, sub(K_RESET, "win"), &g, &mut st);
     assert!(a.describe().contains("review=win"));
     click(&mut a, K_RV_GO, &g, &mut st);
@@ -368,7 +370,7 @@ fn the_sample_review_shows_in_test_pictures_only() {
 #[test]
 fn a_closed_page_resets_through_its_own_fake() {
     crate::services::init(windows::Win32::Foundation::HWND::default(), true);
-    svc::set_rules(svc::Rules::default());
+    svc::set_rules(svc::Rules { new_on: true, ..svc::Rules::default() });
     let mut a = Audio::new();
     assert!(a.resettable().is_some());
     assert!(a.closed_fake.get().is_none(), "resettable() is cheap: nothing made");
@@ -389,12 +391,46 @@ fn a_closed_page_resets_through_its_own_fake() {
     crate::services::shutdown();
 }
 
-/// Settings › "Reset the app's own settings" turns the switches back on: that change goes into the change log too.
+/// Order 135: "New apps volume" is OFF by default (the slider's 50 % only counts once it is on). Nobody who never
+/// touched the switch has `new_on` in settings.cfg: that reads as off; a saved choice (on or off) is kept.
+#[test]
+fn new_apps_volume_is_off_by_default_and_a_saved_choice_stays() {
+    assert_eq!(svc::Rules::default(), svc::Rules { keep: true, new_on: false, new_vol: 0.5 });
+    // a settings file with no `new_on` / `new_vol` (a fresh install, the owner's own file)
+    crate::services::init(windows::Win32::Foundation::HWND::default(), true);
+    svc::set_rules_mem(svc::Rules { keep: false, new_on: true, new_vol: 0.9 });
+    svc::load_rules();
+    assert_eq!(svc::rules(), svc::Rules::default(), "nothing saved: the defaults, new apps off");
+    // saved on, with its volume
+    crate::services::with(|s| {
+        let p = crate::settings::Scope::Page("aud");
+        let _ = s.store.set_bool(p, "new_on", true);
+        let _ = s.store.set_f64(p, "new_vol", 0.1);
+    });
+    svc::load_rules();
+    assert_eq!(svc::rules(), svc::Rules { keep: true, new_on: true, new_vol: 0.1 }, "a saved on keeps its volume");
+    // saved off stays off (and keeps its volume for when it is turned on again)
+    crate::services::with(|s| {
+        let _ = s.store.set_bool(crate::settings::Scope::Page("aud"), "new_on", false);
+    });
+    svc::load_rules();
+    assert_eq!(svc::rules(), svc::Rules { keep: true, new_on: false, new_vol: 0.1 });
+    // the change log's row: nothing pending on a fresh install (the default is the "Windows defaults" value)
+    svc::set_rules(svc::Rules::default());
+    let a = page();
+    let lines: Vec<String> = review(&a, Kind::WindowsDefaults).lines.iter().map(|l| l.label.to_string()).collect();
+    assert!(!lines.iter().any(|l| l == "New apps volume"), "{lines:?}");
+    svc::set_rules(svc::Rules::default());
+    crate::services::shutdown();
+}
+
+/// Settings › "Reset the app's own settings" turns the switches back to their defaults: that change goes into the
+/// change log too.
 #[test]
 fn the_apps_own_reset_logs_the_switches_it_changes() {
     crate::services::init(windows::Win32::Foundation::HWND::default(), true);
     mute::reset_for_test();
-    svc::set_rules(svc::Rules { keep: false, new_on: true, new_vol: 0.5 });
+    svc::set_rules(svc::Rules { keep: false, new_on: false, new_vol: 0.5 });
     reset_app_settings(true);
     let r = rec("keep").expect("an entry");
     assert_eq!((r.was.raw.as_str(), r.now.raw.as_str()), ("off", "on"));
@@ -758,8 +794,8 @@ fn reset_off_the_menu(p: &mut dyn Resettable, kind: Kind) -> (crate::undo::Revie
 #[test]
 fn the_reset_review_reads_and_puts_back_off_the_menus_thread() {
     crate::services::init(windows::Win32::Foundation::HWND::default(), true);
-    svc::set_rules(svc::Rules::default());
     let mut a = page();
+    svc::set_rules(svc::Rules { new_on: true, ..svc::Rules::default() });
     let (rv, res) = reset_off_the_menu(&mut a, Kind::WindowsDefaults);
     let lines: Vec<String> = rv.lines.iter().map(|l| format!("{} · {}", l.label, l.change_text())).collect();
     assert_eq!(lines[..2], ["Keep my devices · On  →  Off".to_string(), "New apps volume · On · 50 %  →  Off".to_string()]);
