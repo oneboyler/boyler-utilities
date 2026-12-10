@@ -2105,3 +2105,198 @@ fn a_dualshock_4_without_a_ps4_index_lists_the_games_and_takes_square() {
     assert!(t.o().view.is_none());
     assert_eq!(t.writes().len(), n);
 }
+
+// ------------------------------------------------------------------------------------------------ Order 139
+
+/// A DualShock 4 Steam like the friend's (Dec 10): the PS4 index has Rocket League `"autosave" "1"`, its file is NOT on
+/// disk; `official` = Steam's app cache lists RL's official DualShock 4 layout and it is downloaded.
+fn ds4_entry_without_file(official: bool, own: Option<&[u8]>) -> T {
+    use bu_controller::appinfo::build::{v41, V};
+    let mut t = T::new();
+    let f = data::fake_steam();
+    let s = std::path::PathBuf::from(data::STEAM);
+    f.files.lock().unwrap().retain(|k, _| !k.ends_with(r"252950\controller_ps4.vdf"));
+    if let Some(b) = own {
+        f.put(data::config().join(r"252950\controller_ps4.vdf"), b);
+    }
+    if official {
+        let off = s.join(r"steamapps\workshop\content\241100\1700935741\932716421548274678_legacy.bin");
+        let text = String::from_utf8(f.get(&off).unwrap()).unwrap();
+        f.put(off, text.replace("\"controller_ps5_edge\"", "\"controller_ps4\""));
+        let o = |t: &'static str, b: &'static str| V::B(vec![("controller_type", V::S(t)), ("enabled_branches", V::S(b))]);
+        let rl = V::B(vec![
+            ("common", V::B(vec![("type", V::S("Game"))])),
+            ("config", V::B(vec![("steamcontrollerconfigdetails", V::B(vec![("1587909035", o("controller_generic", "default")), ("1700935741", o("controller_ps4", "default,preview"))]))])),
+        ]);
+        f.put(s.join(r"appcache\appinfo.vdf"), v41(vec![(252950, rl)]));
+    }
+    {
+        let slot = t.o().svc.clone();
+        *slot.lock().unwrap() = Some(Ok(data::Svc::Fake(bu_controller::ControllerService::new(f, data::BACKUPS).unwrap())));
+    }
+    t.click(K_DEV);
+    let i = PadKind::ALL.iter().position(|k| *k == PadKind::DualShock4).unwrap();
+    t.click(idx(K_MENU, i));
+    assert_eq!(t.o().kind, PadKind::DualShock4);
+    assert_eq!(t.o().game().unwrap().name, "Rocket League");
+    t
+}
+
+/// Every text of the page (not the popup layer) with its box.
+fn page_boxes(t: &mut T) -> Vec<(f32, f32, f32, f32, String)> {
+    t.page_laid().debug_boxes().into_iter().filter_map(|b| b.4.strip_prefix("text:").map(|s| (b.0, b.1, b.2, b.3, s.to_string()))).collect()
+}
+
+/// The friend's second report on 1.2.4: "the layout Steam uses for this game is missing on disk: c:\program files (x86)\..."
+/// (cut off) and a "Left stick" window with nothing in it. Now: Steam's official layout is shown and takes Square.
+#[test]
+fn a_ds4_entry_whose_file_is_missing_shows_the_official_layout_and_takes_square() {
+    let mut t = ds4_entry_without_file(true, None);
+    assert!(t.o().view.is_some(), "the official layout is shown: {:?}", t.o().note);
+    assert!(t.o().note.is_none());
+    t.click_part(Pid::Stick(Side::Left));
+    assert_eq!(t.o().sel, Some(Pid::Stick(Side::Left)));
+    assert!(page_texts(&mut t).len() > 3, "the window has its settings");
+    t.click(idx(Open::k("ls.shape"), 2));
+    let own_path = data::config().join(r"252950\controller_ps4.vdf");
+    let own = t.o().svc_do(|s| s.fake_text(&own_path)).unwrap().expect("the own copy");
+    assert!(own.contains("\"deadzone_shape\"\t\t\"2\"") && own.contains("\"progenitor\"\t\t\"workshop://1700935741\""), "{own}");
+    // Steam (its Cloud?) removes the own copy again: the watch says so in plain words, not "missing on disk"
+    assert!(t.o().chk.is_some());
+    t.o().svc_do(|s| {
+        if let data::Svc::Fake(c) = s {
+            c.os().files.lock().unwrap().retain(|k, _| !k.ends_with(r"252950\controller_ps4.vdf"));
+        }
+    })
+    .unwrap();
+    t.verify_round();
+    assert_eq!(t.o().chk.as_ref().and_then(|c| c.gone), Some(bu_controller::OwnCopyGone::File));
+    t.click(sub(K_PANEL, "x"));
+    let tx: Vec<String> = page_boxes(&mut t).into_iter().map(|b| b.4).collect();
+    assert!(tx.iter().any(|s| s == "Steam removed your layout file for Rocket League \u{b7} it uses Steam\u{2019}s layout again"), "{tx:?}");
+    assert!(!tx.iter().any(|s| s.contains("missing on disk")), "{tx:?}");
+    let els = t.build();
+    assert!(els.iter().any(|e| has_key(e, K_MINE)), "Put mine back");
+}
+
+/// No sure official layout: the tab's own words, and a click on a part opens NO empty window.
+#[test]
+fn with_no_layout_to_show_a_part_click_opens_no_empty_window() {
+    let mut t = ds4_entry_without_file(false, None);
+    assert!(t.o().view.is_none());
+    let note = t.o().note.clone().unwrap_or_default();
+    assert!(note.contains("change it once in Steam"), "{note}");
+    let n = t.writes().len();
+    for p in [Pid::Stick(Side::Left), Pid::Trig(Side::Right), Pid::B(ButtonId::Cross)] {
+        t.click_part(p);
+        assert_eq!(t.o().sel, None, "{p:?}: no window");
+        {
+            let mut cx = Cx::new(t.now, false, &t.g, &mut t.st).for_page("pad");
+            assert!(t.p.popup(&mut cx).is_none(), "{p:?}: nothing in the popup layer");
+        }
+        assert_eq!(t.toast(), note);
+    }
+    assert_eq!(t.writes().len(), n, "nothing written");
+}
+
+/// The note is readable whole: a long one (a path) wraps inside the page, it is never cut.
+#[test]
+fn a_long_note_with_a_path_wraps_and_is_never_cut() {
+    // Rocket League's own copy is there but can't be read as a layout: the note names the whole path
+    let mut t = ds4_entry_without_file(false, Some(b"\"controller_mappings\"\n{\n\t\"version\"\t\t\"3\"\n"));
+    let own = data::config().join(r"252950\controller_ps4.vdf");
+    let note = t.o().note.clone().expect("a note");
+    assert!(note.contains(&own.display().to_string()), "{note}");
+    let b = page_boxes(&mut t).into_iter().find(|b| b.4 == note).expect("the note is on the page");
+    assert!(b.0 + b.2 <= WIN_W, "inside the page: {b:?}");
+    assert!(b.3 >= 2.0 * lh(11.5, 1.35) - 0.5, "wrapped over more than one line, not cut: {b:?}");
+}
+
+/// Order 139 picture (off-screen, never on screen): the wrapped note and the "Steam removed your layout file" line.
+/// `BU_PIC_OUT=<dir> cargo test -p bu-app -- --ignored pictures_139`
+#[test]
+#[ignore]
+fn pictures_139() {
+    let Ok(dir) = std::env::var("BU_PIC_OUT") else { return };
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    let icons = crate::icons::Icons::new();
+    let paint = |t: &mut T, name: &str| {
+        t.now += 2000.0;
+        let mut cx = Cx::new(t.now, false, &t.g, &mut t.st).for_page("pad");
+        let kids = t.p.build(&mut cx);
+        drop(cx);
+        let page = crate::ui::lay::Laid::new(&t.g, El::block().w(WIN_W).pad(2.0, 26.0, 18.0, 26.0).children(kids), WIN_W, None);
+        let (w, h) = (WIN_W, crate::ui::WIN_H);
+        let mut s = crate::gfx::new_surface(w as i32, h as i32).unwrap();
+        t.g.begin(s.canvas());
+        t.g.fill_rect(0.0, 0.0, w, h, crate::gfx::Rgba::rgb(28, 30, 38));
+        page.paint(&t.g, &icons, 0.0, crate::ui::PAGE_TOP, None);
+        t.g.end();
+        let px = crate::png::from_surface(&mut s);
+        crate::png::save_png(&px, &format!("{dir}/{name}.png")).expect("save");
+    };
+    let mut t = ds4_entry_without_file(false, Some(b"\"controller_mappings\"\n{\n\t\"version\"\t\t\"3\"\n"));
+    paint(&mut t, "139_note_wraps");
+    let mut t = ds4_entry_without_file(false, None);
+    paint(&mut t, "139_change_it_once");
+    let mut t = ds4_entry_without_file(true, None);
+    t.click_part(Pid::Stick(Side::Left));
+    t.click(idx(Open::k("ls.shape"), 2));
+    t.o().svc_do(|s| {
+        if let data::Svc::Fake(c) = s {
+            c.os().files.lock().unwrap().retain(|k, _| !k.ends_with(r"252950\controller_ps4.vdf"));
+        }
+    })
+    .unwrap();
+    t.verify_round();
+    t.click(sub(K_PANEL, "x"));
+    paint(&mut t, "139_steam_removed_it");
+}
+
+/// Review: a `"template"` entry whose file is missing opens Steam's official layout - the line under the set is not
+/// "A community layout".
+#[test]
+fn a_missing_template_is_not_called_a_community_layout() {
+    let mut t = ds4_entry_without_file(true, None);
+    let idx = data::config().join("configset_controller_ps4.vdf");
+    t.o().svc_do(|s| s.fake_put(&idx, b"\"controller_config\"\n{\n\t\"252950\"\n\t{\n\t\t\"template\"\t\t\"controller_ps4_gamepad_fps.vdf\"\n\t}\n}\n")).unwrap();
+    t.o().reload();
+    t.settle();
+    assert!(t.o().view.is_some());
+    let tx: Vec<String> = page_boxes(&mut t).into_iter().map(|b| b.4).collect();
+    assert!(!tx.iter().any(|s| s.starts_with("A community layout")), "{tx:?}");
+    assert!(tx.iter().any(|s| s == "Changes apply when you click back into the game"), "{tx:?}");
+}
+
+/// Review: a part clicked while another game is still being read says nothing (not the last game's note).
+#[test]
+fn a_part_click_while_another_game_is_read_says_nothing() {
+    let mut t = ds4_entry_without_file(true, None);
+    t.click(K_GAME);
+    let y = t.o().games.iter().position(|g| g.name == "Yakuza 0").unwrap();
+    t.click(idx(K_MENU, y));
+    assert!(t.o().note.is_some() && t.o().view.is_none(), "Yakuza: no layout");
+    t.slow(300);
+    // Rocket League picked, and at once (its read still out) the left stick
+    t.click(K_GAME);
+    let rl = t.o().games.iter().position(|g| g.name == "Rocket League").unwrap();
+    let mut cx = Cx::new(t.now, false, &t.g, &mut t.st).for_page("pad");
+    t.p.event(&Ev::Press(idx(K_MENU, rl), 100.0, 300.0, (90.0, 290.0, 20.0, 20.0)), &mut cx);
+    t.p.event(&Ev::Click(idx(K_MENU, rl)), &mut cx);
+    drop(cx);
+    t.o().toast = None;
+    let s = BIG_W / pic::PIC_W;
+    let p = t.o().pic.parts.iter().find(|p| p.id == Pid::Stick(Side::Left)).unwrap().clone();
+    let (l, tp, r, b) = p.hit_boxes(&t.g)[0];
+    let k = Open::box_key(Pid::Stick(Side::Left), 0);
+    let mut cx = Cx::new(t.now, false, &t.g, &mut t.st).for_page("pad");
+    t.p.event(&Ev::Press(k, (l + r) / 2.0 * s, (tp + b) / 2.0 * s, (l * s, tp * s, (r - l) * s, (b - tp) * s)), &mut cx);
+    t.p.event(&Ev::Click(k), &mut cx);
+    drop(cx);
+    assert!(t.o().out_state > 0, "the read is still out");
+    assert_eq!(t.toast(), "", "nothing said while Rocket League is read");
+    t.slow(0);
+    t.settle();
+}

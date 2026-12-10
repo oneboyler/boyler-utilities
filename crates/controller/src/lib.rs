@@ -40,6 +40,6 @@ pub use live::{LiveState, LiveView};
 pub use os::{Battery, BatteryLevel, Connection, PadInfo, PadOs, PadSource, SteamOs};
 pub use parts::{ButtonId, PadKind, Part, Side};
 pub use prefs::{PrefSetting, Prefs};
-pub use service::ControllerService;
+pub use service::{ControllerService, OwnCopyGone};
 pub use settings::{Change, GyroMode, GyroSetting, PadView, PressSetting, StickMode, StickSetting, TouchMode, TouchSetting, TriggerSetting};
 pub use steam::{Game, LayoutSource, SteamPaths};

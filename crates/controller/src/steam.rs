@@ -40,6 +40,9 @@ pub enum LayoutSource {
     /// Order 137: no entry for this controller type yet (an installed game / a shortcut nobody changed in Steam). Some = the
     /// official layout Steam gives this controller type for sure (its workshop id, [`AppInfo::official_for`]); None =
     /// Steam's choice can't be read for sure here - the tab says "change it once in Steam", it never guesses a layout.
+    /// Order 139: also what opening a game makes of an entry whose file is not on disk (`"autosave" "1"` with no
+    /// `<game>\controller_<type>.vdf`, a `"template"` not in `controller_base\templates`) - a friend's DualShock 4 had one
+    /// for Rocket League ([`SteamPaths::missing_as_no_entry`]; the game list keeps the entry as Steam wrote it).
     NoEntry(Option<String>),
 }
 
@@ -171,6 +174,20 @@ impl SteamPaths {
             LayoutSource::NoEntry(Some(id)) => self.workshop_file(os, id),
             LayoutSource::Other(..) | LayoutSource::NoEntry(None) => None,
         }
+    }
+
+    /// Order 139: a game whose index entry names a file that is not there (its own copy / a template) is handled like a
+    /// game with no entry: Steam's official layout for this pad type when it is sure, else "change it once in Steam".
+    pub fn missing_as_no_entry(&self, os: &dyn SteamOs, mut game: Game, kind: PadKind, n: &Names) -> Game {
+        let missing = match &game.source {
+            LayoutSource::Autosave => !os.exists(&self.autosave_path(&game.key, kind)),
+            LayoutSource::Template(f) => !os.exists(&self.template_path(f)),
+            _ => false,
+        };
+        if missing {
+            game.source = LayoutSource::NoEntry(game.appid.and_then(|id| official_of(n, id, kind)));
+        }
+        game
     }
 
     /// Steam's app cache (Order 137, binary, read-only).
@@ -339,10 +356,7 @@ impl SteamPaths {
             if *id == DESKTOP_APPID || *id == REDIST_APPID || !info.is_none_or(|i| i.is_playable()) || has(&key) {
                 continue;
             }
-            let official = match (info, official_type(kind)) {
-                (Some(i), Some(t)) if !n.betas.contains(id) => i.official_for(t).map(|o| o.id.clone()),
-                _ => None,
-            };
+            let official = official_of(n, *id, kind);
             let steam_input = switches.get(&key).map(|v| SteamInputSwitch::Value(v.clone())).unwrap_or(SteamInputSwitch::Default);
             more.push(Game { key, appid: Some(*id), name: name.clone(), shortcut: false, installed: true, source: LayoutSource::NoEntry(official), steam_input });
         }
@@ -373,6 +387,15 @@ impl SteamPaths {
             .collect();
         v.sort();
         v
+    }
+}
+
+/// The official layout Steam gives this pad type for this game for sure (Order 137: exactly one listed for the type, the
+/// game not on a beta branch); None = not sure.
+fn official_of(n: &Names, id: u32, kind: PadKind) -> Option<String> {
+    match (n.info.get(&id), official_type(kind)) {
+        (Some(i), Some(t)) if !n.betas.contains(&id) => i.official_for(t).map(|o| o.id.clone()),
+        _ => None,
     }
 }
 

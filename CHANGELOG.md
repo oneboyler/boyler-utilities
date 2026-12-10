@@ -1,5 +1,8 @@
 # Boyler Utilities — What's new
 
+## 1.2.5 (2026-12-10)
+- Controller: a game whose layout file Steam points to is missing (seen with Rocket League on a DualShock 4) no longer gets stuck on "the layout Steam uses for this game is missing on disk" with empty button windows. The tab shows Steam's official layout for your controller when Steam has one (your first change makes your own copy, like Steam's first save), otherwise it says to change the layout once in Steam. A long message now wraps so you can read all of it, a click on a button with no layout to show opens nothing, and if Steam removes the copy the app made, the tab says so in plain words.
+
 ## 1.2.4 (2026-12-09)
 - Controller: a DualShock 4 (and every other controller) now lists your installed Steam games and non-Steam shortcuts even if you never changed their layout in Steam - before, the list stayed empty and nothing (like a Square dead zone) could be set. A game whose official layout for your controller Steam has (like Rocket League's) can be changed right away: the first change makes it your own copy, just like Steam's first save, and "Back to how your PC was" takes it away again. For other games the tab says to change the layout once in Steam first.
 - Audio: "New apps volume" is off unless you turn it on, so apps keep the volume you gave them (before, every app you opened got 50 % at each start, even if you had set it lower). The slider still starts at 50 % and only counts once the switch is on; if you ever turned the switch on or off yourself, it stays as you left it.

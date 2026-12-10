@@ -208,6 +208,8 @@ struct Chk {
     misses: u32,
     /// Steam loaded the file and other values are in it
     replaced: bool,
+    /// Order 139: the file the app wrote is gone / Steam's index points elsewhere (`replaced` is set too)
+    gone: Option<bu_controller::OwnCopyGone>,
     /// a change was written while the question was out: its answer is thrown away and the question asked again
     stale: bool,
     /// which watch this is (an answer for an older one is thrown away)
@@ -344,6 +346,9 @@ struct Open {
     undo_q: Vec<bool>,
     prefs: Vec<Prefs>,
     note: Option<String>,
+    /// Order 139: the shown game is a community / template layout AS OPENED (a template entry whose file is missing opens
+    /// Steam's official layout); None = not read yet (the list's entry says)
+    community: Option<bool>,
     sel: Option<Pid>,
     /// a part's window opened (its show motion)
     part_at: f64,
@@ -594,6 +599,7 @@ impl Open {
             undo_q: Vec::new(),
             prefs: vec![],
             note: None,
+            community: None,
             sel: None,
             part_at: -1e9,
             swap_at: -1e9,
@@ -846,6 +852,7 @@ impl Open {
             self.prefs = p;
         }
         self.note = l.note;
+        self.community = l.community;
     }
 
     /// The view a read holds of this game on this controller type (the undo step of a write: before / after).
@@ -926,6 +933,7 @@ impl Open {
                         c.file = file;
                         c.mark_last = mark;
                         c.replaced = false;
+                        c.gone = None;
                         c.misses = 0;
                         c.asked = f64::NEG_INFINITY;
                         // a question for fewer changes may be out: its answer is thrown away
@@ -935,7 +943,7 @@ impl Open {
                         // (a question of an older watch that is still out is thrown away by its generation)
                         self.chk_gen += 1;
                         let name = self.games.iter().find(|g| g.key == *game).map(|g| g.name.clone()).unwrap_or_else(|| game.clone());
-                        let mut c = Chk { key: game.clone(), kind: *kind, set: *set, game: name, changes: Vec::new(), mark, mark_last: mark, file, out: false, asked: f64::NEG_INFINITY, misses: 0, replaced: false, stale: false, gen: self.chk_gen };
+                        let mut c = Chk { key: game.clone(), kind: *kind, set: *set, game: name, changes: Vec::new(), mark, mark_last: mark, file, out: false, asked: f64::NEG_INFINITY, misses: 0, replaced: false, gone: None, stale: false, gen: self.chk_gen };
                         c.push(changes);
                         self.chk = Some(c);
                     }
@@ -961,6 +969,10 @@ impl Open {
             Verdict::NotYet => c.misses += 1,
             Verdict::Kept => self.chk = None,
             Verdict::Replaced => c.replaced = true,
+            Verdict::Gone(why) => {
+                c.replaced = true;
+                c.gone = Some(why);
+            }
         }
     }
 
@@ -1009,7 +1021,12 @@ impl Open {
     /// The line under the set row once Steam replaced the values (Order 102): plain words + one link.
     fn replaced_line(&mut self, cx: &mut Cx) -> Option<El> {
         let c = self.chk.as_ref().filter(|c| c.replaced)?;
-        let words = format!("Steam changed {}\u{2019}s controller settings back \u{b7} your values were replaced", c.game);
+        let words = match c.gone {
+            None => format!("Steam changed {}\u{2019}s controller settings back \u{b7} your values were replaced", c.game),
+            // Order 139: plain words for an own copy Steam removed / stopped using (not "missing on disk")
+            Some(bu_controller::OwnCopyGone::File) => format!("Steam removed your layout file for {} \u{b7} it uses Steam\u{2019}s layout again", c.game),
+            Some(bu_controller::OwnCopyGone::Index) => format!("Steam no longer uses your layout file for {} \u{b7} it went back to another layout", c.game),
+        };
         Some(
             El::row()
                 .center()
@@ -1086,6 +1103,8 @@ impl Open {
     /// The shown view goes (another game / controller type is read): the panels wait for the worker's answer.
     fn clear_view(&mut self) {
         self.view = None;
+        self.note = None;
+        self.community = None;
         self.steam = None;
         self.lay = None;
         self.steam_lay = None;
@@ -1268,6 +1287,15 @@ impl Open {
                 self.dlg = Some(now);
             } else {
                 self.say(NO_PAD_TIP, now);
+            }
+            return;
+        }
+        if id.is_some() && self.view.is_none() {
+            // Order 139: no layout to show (its note says why) - no part window with nothing in it
+            let why = self.note.clone().unwrap_or_else(|| "No layout of this game to show".into());
+            self.sel = None;
+            if self.ready && self.out_state == 0 {
+                self.say(why, now); // (another game / controller still being read: nothing to say yet)
             }
             return;
         }
@@ -1872,7 +1900,7 @@ impl Open {
         let set_name = self.sets.iter().find(|s| s.id == self.set).map(|s| s.title.clone()).unwrap_or_else(|| "Default".into());
         let text = match (&self.note, self.game()) {
             (Some(n), _) => n.clone(),
-            (None, Some(g)) if g.is_community() => "A community layout · your first change makes it your own copy".into(),
+            (None, Some(g)) if self.community.unwrap_or_else(|| g.is_community()) => "A community layout · your first change makes it your own copy".into(),
             (None, Some(g)) if g.shortcut => "Not a Steam game · works because it is added to Steam".into(),
             _ => "Changes apply when you click back into the game".into(),
         };
@@ -1890,7 +1918,12 @@ impl Open {
             // Order 045: `h('button',{class:'mbtn pdset','data-tip':'Action set · Steam can switch between sets with a button'})`
             .child(mbtn::mbtn(cx, K_SET, Mb::Set(&set_name), false).tip("Action set \u{b7} Steam can switch between sets with a button"))
             .children(undo)
-            .child(El::text(text, Font::new(11.5, 400), FG3(), lh(11.5, 1.35)).ellipsis().shrink(1.0).min_w(0.0))
+            .child(if self.note.is_some() {
+                // Order 139: a note (why there is no layout - a path, Steam's words) wraps: every word of it readable
+                El::text(text, Font::new(11.5, 400), FG3(), lh(11.5, 1.35)).wrapping().flex1().min_w(0.0)
+            } else {
+                El::text(text, Font::new(11.5, 400), FG3(), lh(11.5, 1.35)).ellipsis().shrink(1.0).min_w(0.0)
+            })
             .child(look::pdlive(self.connected().is_some()))
     }
 

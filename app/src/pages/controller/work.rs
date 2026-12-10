@@ -53,11 +53,13 @@ pub struct Loaded {
     /// None = the controllers' files could not be read (the page keeps what it has)
     pub prefs: Option<Vec<Prefs>>,
     pub note: Option<String>,
+    /// Order 139: the opened game is a community / template layout as Steam uses it now (None = nothing opened)
+    pub community: Option<bool>,
 }
 
 impl Loaded {
     fn empty(kind: PadKind, note: Option<String>) -> Loaded {
-        Loaded { kind, games: vec![], gi: 0, set: 0, sets: None, lay: None, steam_lay: None, view: None, steam: None, prefs: None, note }
+        Loaded { kind, games: vec![], gi: 0, set: 0, sets: None, lay: None, steam_lay: None, view: None, steam: None, prefs: None, note, community: None }
     }
 }
 
@@ -122,6 +124,8 @@ pub enum Verdict {
     Kept,
     /// Steam loaded it and other values are in the file
     Replaced,
+    /// Order 139: the file the app wrote is gone again / Steam's index no longer points at it
+    Gone(bu_controller::OwnCopyGone),
 }
 
 impl Job {
@@ -281,6 +285,11 @@ impl Worker {
     fn verify(&self, v: &Verify) -> Verdict {
         let g = self.svc.lock().unwrap_or_else(|p| p.into_inner());
         let Some(Ok(s)) = &*g else { return Verdict::NotYet };
+        // Order 139: the own copy the app wrote is not on disk any more, or not the one Steam's index names (no need to
+        // wait for Steam's log: that file is not what Steam plays with)
+        if let Ok(Some(why)) = s.own_copy_gone(&v.key, v.kind) {
+            return Verdict::Gone(why);
+        }
         // Steam (its Cloud) pointed the game at another layout file: ours is not the one it plays with any more
         let same = |a: &std::path::Path, b: &std::path::Path| a.to_string_lossy().to_ascii_lowercase() == b.to_string_lossy().to_ascii_lowercase();
         if s.layout_path(&v.key, v.kind).is_ok_and(|p| !same(&p, &v.file)) {
@@ -356,6 +365,7 @@ pub fn load(s: &Svc, want: &Want) -> Loaded {
                 l.steam_lay = s.steam_layout_of(&o).ok();
                 l.steam = l.steam_lay.as_ref().map(|sl| steam_view(sl, set, kind));
                 l.sets = Some(sets);
+                l.community = Some(o.game.is_community());
                 l.lay = Some(o.layout);
             }
             Err(e) => {

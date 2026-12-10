@@ -183,6 +183,9 @@ impl Svc {
     pub fn changes_in_place(&self, key: &str, kind: PadKind, set: u32, changes: &[Change]) -> Result<bool> {
         with!(self, s => s.changes_in_place(key, kind, set, changes))
     }
+    pub fn own_copy_gone(&self, key: &str, kind: PadKind) -> Result<Option<bu_controller::OwnCopyGone>> {
+        with!(self, s => s.own_copy_gone(key, kind))
+    }
     pub fn open_in_steam_link(&self, g: &Game) -> Result<String> {
         with!(self, s => s.open_in_steam_link(g))
     }

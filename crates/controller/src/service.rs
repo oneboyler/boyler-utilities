@@ -36,6 +36,15 @@ pub const NAMES_KEEP: Duration = Duration::from_secs(30);
 /// app starts from when `configset_controller_<type>.vdf` does not exist yet.
 pub const CONFIGSET_NEW: &str = "\"controller_config\"\n{\n}\n";
 
+/// Order 139: how the own copy the app wrote stopped being the one Steam uses ([`ControllerService::own_copy_gone`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnCopyGone {
+    /// the file is not on disk any more
+    File,
+    /// Steam's index no longer points the game at it (another layout, or no entry)
+    Index,
+}
+
 /// One undoable step: every file it changed with its bytes before (None = the file did not exist) and after.
 #[derive(Debug, Clone)]
 struct Step {
@@ -142,6 +151,8 @@ impl<O: SteamOs> ControllerService<O> {
     /// Read the layout Steam uses now for a game of `games` (Order 047: the page reads its whole view - action sets, the
     /// view, Steam's own layout - from this one read).
     pub fn open_game(&self, game: Game, kind: PadKind) -> Result<Opened> {
+        // Order 139: an entry whose file is missing = no entry (never the dead end "missing on disk")
+        let game = self.steam.missing_as_no_entry(&self.os, game, kind, &self.names());
         let path = self.steam.active_file(&self.os, &game, kind).ok_or_else(|| Error::NoLayoutFile(game.name.clone()))?;
         if !self.os.exists(&path) {
             return Err(Error::LayoutMissing(path));
@@ -353,12 +364,38 @@ impl<O: SteamOs> ControllerService<O> {
     /// Does the layout file, read again now, still hold every one of `changes`? (False = something - Steam, its Cloud -
     /// wrote other values over them.)
     pub fn changes_in_place(&self, key: &str, kind: PadKind, set: u32, changes: &[Change]) -> Result<bool> {
+        // Order 139: the file the app wrote is gone again / not the one Steam's index names
+        if self.own_copy_gone(key, kind)?.is_some() {
+            return Ok(false);
+        }
         let o = self.open(key, kind)?;
         let mut again = o.layout.clone();
         for c in changes {
             again.apply(set, c).map_err(|err| Error::Layout { path: o.path.clone(), err })?;
         }
         Ok(again.text() == o.layout.text())
+    }
+
+    /// Order 139: the app's newest write of this game's own copy (`<game>\controller_<type>.vdf`, still on the undo list) is
+    /// no longer what Steam uses: the file is gone again, or Steam's index no longer points the game at it. None = it is
+    /// there, or the app's last step took it away on purpose (undo / "Back to how your PC was").
+    pub fn own_copy_gone(&self, key: &str, kind: PadKind) -> Result<Option<OwnCopyGone>> {
+        // a game Steam dropped from its index (and that is not installed) is in no list any more: its key as given
+        let game_key = match self.game(key, kind) {
+            Ok(g) => g.key,
+            Err(Error::NoLayoutFile(_)) => key.to_string(),
+            Err(e) => return Err(e),
+        };
+        let own = self.steam.autosave_path(&game_key, kind);
+        let wrote = self.undo.iter().rev().find_map(|s| s.files.iter().find(|(p, _, _)| *p == own)).is_some_and(|(_, _, after)| !after.is_empty());
+        if !wrote {
+            return Ok(None);
+        }
+        if !self.os.exists(&own) {
+            return Ok(Some(OwnCopyGone::File));
+        }
+        let points = self.steam.configset(&self.os, kind)?.into_iter().any(|(k, s)| k.eq_ignore_ascii_case(&game_key) && s == LayoutSource::Autosave);
+        Ok((!points).then_some(OwnCopyGone::Index))
     }
 
     /// Apply one change (one undo step).
